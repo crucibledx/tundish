@@ -59,6 +59,10 @@ fcntl.flock(lock, fcntl.LOCK_UN)
 path = re.search(r'\\S*fastlane-\\S+\\.json', sys.argv[-1]).group(0)
 with open(os.path.join(state, 'envelopes.jsonl'), 'a') as fh:
     fh.write(open(path).read().strip() + '\\n')
+json.dump(
+    {'auth': os.environ.get('FAST_LANE_TEST_AUTH'), 'quoted': os.environ.get('FAST_LANE_TEST_QUOTED')},
+    open(os.path.join(state, 'child-env.json'), 'w'),
+)
 time.sleep(float(os.environ.get('FAKE_DROID_SLEEP', '0.3')))
 fcntl.flock(lock, fcntl.LOCK_EX)
 data = json.load(open(os.path.join(state, 'counter.json')))
@@ -127,6 +131,8 @@ describe('fast-lane runner', () => {
         FAST_LANE_TMP_DIR: join(dir, 'tmp'),
         FAST_LANE_DROID_CMD: `/usr/bin/python3 ${fakeDroid}`,
         FAST_LANE_TIMEOUT_CMD: '',
+        // Hermetic by default: a dev machine's real daemon.env must never leak into a fake droid.
+        FAST_LANE_DAEMON_ENV: '',
         FAKE_DROID_STATE: droidState,
         ...env,
       } as Record<string, string>,
@@ -600,5 +606,37 @@ describe('fast-lane runner', () => {
       await proc.exited
     }
     expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('"done"')
+  })
+
+  test('exports the daemon env into the droid child env, file values overriding inherited ones', async () => {
+    const {env, droidState} = setup([entry(1764092400000, NAZAR)])
+    const daemonEnv = join(dir, 'daemon.env')
+    writeFileSync(
+      daemonEnv,
+      [
+        '# comment',
+        'FAST_LANE_TEST_AUTH=from-daemon-env',
+        'export FAST_LANE_TEST_QUOTED="with space"',
+        'not a var line',
+      ].join('\n'),
+    )
+    env.FAST_LANE_DAEMON_ENV = daemonEnv
+    env.FAST_LANE_TEST_AUTH = 'inherited-loses'
+    await runOnce(env)
+
+    const childEnv = JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8'))
+    expect(childEnv.auth).toBe('from-daemon-env')
+    expect(childEnv.quoted).toBe('with space')
+  })
+
+  test('a missing daemon env file warns and still runs with the inherited environment', async () => {
+    const {env, state, droidState} = setup([entry(1764092400000, NAZAR)])
+    env.FAST_LANE_DAEMON_ENV = join(dir, 'no-such-daemon.env')
+    const stdout = await runOnce(env)
+
+    const childEnv = JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8'))
+    expect(childEnv.auth).toBeNull()
+    expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('"done"')
+    expect(stdout).toContain('not found')
   })
 })
