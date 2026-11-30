@@ -11,6 +11,7 @@ import {
   parseSlackPayload,
 } from '@domain/slack-event'
 import type {Workstream} from '@domain/workstreams'
+import {deliver, type DeliveryDeps} from '@application/deliver'
 import {type Decision, OUTCOMES} from '@infrastructure/logging'
 import type {MessageStore} from '@infrastructure/message-store'
 import {type SignedRequest, verifySlackSignature} from '@infrastructure/slack-signature'
@@ -23,6 +24,9 @@ export type SlackEventDeps = {
   config: ConfigResult
   store: MessageStore
   threads: ThreadMap
+  /** Builds the delivery clients once the config is known valid. */
+  delivery: (config: BridgeConfig) => DeliveryDeps
+  waitUntil: (promise: Promise<unknown>) => void
   log: (decision: Decision) => void
 }
 
@@ -53,7 +57,7 @@ export async function handleSlackEvent(request: SignedRequest, deps: SlackEventD
     log({outcome: `ignored:${IGNORE_REASONS.EVENT}`, event_id: payload.eventId})
     return OK
   }
-  await recordMessage(payload, config.config, deps)
+  await recordMessage(payload, config.config, deps, deps.delivery(config.config))
   return OK
 }
 
@@ -88,7 +92,8 @@ async function threadOwner(
 async function recordMessage(
   payload: MessagePayload,
   config: BridgeConfig,
-  {store, threads, log}: SlackEventDeps,
+  {store, threads, waitUntil, log}: SlackEventDeps,
+  delivery: DeliveryDeps,
 ): Promise<void> {
   const fields: LogFields = {event_id: payload.eventId, channel: payload.message.channel, ts: payload.message.ts}
   const filtered = filterMessage(payload, config.channelMap)
@@ -130,4 +135,11 @@ async function recordMessage(
     }
   }
   if (recorded) log({...fields, outcome: OUTCOMES.RECORDED, ws: decision.ws, via: decision.via})
+
+  // Delivery and acks run after the 200; a surprise failure is logged, never thrown back at Slack.
+  waitUntil(
+    deliver(delivery, message, decision, payload.eventId).catch(() => {
+      log({...fields, outcome: OUTCOMES.FAILED, ws: decision.ws, via: decision.via})
+    }),
+  )
 }

@@ -13,4 +13,5 @@
     "bindings": [{"name": "RELAY_GATE", "class_name": "RelayGate"}],
   },
   "migrations": [{"tag": "v1", "new_sqlite_classes": ["RelayGate"]}],
+  "triggers": {"crons": ["*/10 * * * *"]},
 }

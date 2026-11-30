@@ -30,8 +30,8 @@ export async function slackRequest(body: string, {secret = 'fake-signing-secret'
   })
 }
 
-export function postEvent(request: Request, env: Parameters<typeof worker.fetch>[1]) {
-  return worker.fetch(request, env, fakeCtx)
+export function postEvent(request: Request, env: Parameters<typeof worker.fetch>[1], ctx: ExecutionContext = fakeCtx) {
+  return worker.fetch(request, env, ctx)
 }
 
 type Fields = Record<string, unknown>
