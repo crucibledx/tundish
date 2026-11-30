@@ -32,7 +32,7 @@ export async function claimThread(
   const {channelMap, relayUrls, bridgeToken} = config.config
 
   const token = bearerToken(authorization)
-  if (token === undefined || !constantTimeEqual(token, bridgeToken)) {
+  if (token === undefined || !(await constantTimeEqual(token, bridgeToken))) {
     return {status: 401, body: {ok: false, error: 'unauthorized'}}
   }
 

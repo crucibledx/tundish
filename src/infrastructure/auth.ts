@@ -4,12 +4,18 @@ export function bearerToken(authorization: string | null): string | undefined {
   return match?.[1]
 }
 
-/** Compares byte by byte after a length check, so the compare time does not depend on the mismatch position. */
-export function constantTimeEqual(a: string, b: string): boolean {
+/**
+ * Compares the SHA-256 digests of both values byte by byte, so the compare time depends on neither the mismatch
+ * position nor the length difference.
+ */
+export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   const encoder = new TextEncoder()
-  const bytesA = encoder.encode(a)
-  const bytesB = encoder.encode(b)
-  if (bytesA.length !== bytesB.length) return false
+  const [digestA, digestB] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(a)),
+    crypto.subtle.digest('SHA-256', encoder.encode(b)),
+  ])
+  const bytesA = new Uint8Array(digestA)
+  const bytesB = new Uint8Array(digestB)
   let diff = 0
   for (let i = 0; i < bytesA.length; i++) diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0)
   return diff === 0

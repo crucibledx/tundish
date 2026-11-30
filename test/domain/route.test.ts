@@ -40,7 +40,7 @@ describe('route (AC-20 to AC-23, AC-25)', () => {
     })
   })
 
-  describe('channel fallback (AC-20)', () => {
+  describe('channel fallback (AC-22)', () => {
     test("a plain top-level message goes to the channel's workstream, via channel", () => {
       expect(route(message(), CHANNEL_MAP, undefined, ALL)).toEqual({
         ws: 'root',
@@ -60,7 +60,7 @@ describe('route (AC-20 to AC-23, AC-25)', () => {
     })
   })
 
-  describe('directives (AC-21, AC-22)', () => {
+  describe('directives (AC-20, AC-21)', () => {
     test.each([
       ['forge: hello', 'forge'],
       ['EMBER: hello', 'ember'],
@@ -98,10 +98,6 @@ describe('route (AC-20 to AC-23, AC-25)', () => {
     test('a directive in a reply routes that message only', () => {
       const decision = route(reply({text: 'ember: one off'}), CHANNEL_MAP, 'forge', ALL)
       expect(decision).toMatchObject({ws: 'ember', kind: 'reply', via: 'prefix'})
-    })
-    test('the text is never altered', () => {
-      const text = 'forge: keep  me   verbatim'
-      expect(message({text}).text).toBe(text)
     })
   })
 

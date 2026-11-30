@@ -109,11 +109,13 @@ async function recordMessage(
   const claimed = await threadOwner(message, {threads, log}, fields)
   const decision = route(message, config.channelMap, claimed, connected, payload.botUserId)
 
+  // A failed record write loses only dedupe and the ledger line; the thread claim below is an independent key.
+  let recorded = false
   try {
     await store.put(messageRecord(message, {ws: decision.ws, via: decision.via}))
+    recorded = true
   } catch {
     log({...fields, outcome: OUTCOMES.KV_LIMIT})
-    return
   }
   if (decision.kind === MESSAGE_KINDS.TOP) {
     try {
@@ -122,5 +124,5 @@ async function recordMessage(
       log({...fields, outcome: OUTCOMES.KV_LIMIT})
     }
   }
-  log({...fields, outcome: OUTCOMES.RECORDED, ws: decision.ws, via: decision.via})
+  if (recorded) log({...fields, outcome: OUTCOMES.RECORDED, ws: decision.ws, via: decision.via})
 }

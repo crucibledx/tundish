@@ -8,7 +8,10 @@ const key = (channel: string, threadTs: string) => `thread:${channel}:${threadTs
 export type ThreadMap = {
   get(channel: string, threadTs: string): Promise<Workstream | undefined>
   put(channel: string, threadTs: string, ws: Workstream): Promise<void>
-  /** Claims a thread, returning the previous owner (null when unclaimed). Each claim resets the TTL. */
+  /**
+   * Claims a thread, returning the previous owner (null when unclaimed). Each claim resets the TTL. KV has no atomic
+   * read-modify-write, so under concurrent claims the last write still wins but `previous` is best effort.
+   */
   claim(channel: string, threadTs: string, ws: Workstream): Promise<Workstream | null>
 }
 
