@@ -1,6 +1,7 @@
 import {afterEach, beforeEach, describe, expect, type Mock, setSystemTime, spyOn, test} from 'bun:test'
 
-import {fakeEnv} from './support/env'
+import worker from '../src/index'
+import {FAKE_SECRETS, fakeCtx, fakeEnv} from './support/env'
 import {fakeKv} from './support/kv'
 import {messagePayload, NOW_SECONDS, postEvent, slackRequest} from './support/slack'
 
@@ -61,7 +62,7 @@ describe('POST /slack/events', () => {
       const kv = fakeKv()
       const response = await send(paddedPayload(MAX_BYTES), kv)
       expect(response.status).toBe(200)
-      expect(kv.calls.put).toHaveLength(1)
+      expect(kv.calls.put).toHaveLength(2)
     })
 
     test('a signed body one byte over 256 KB → 413', async () => {
@@ -121,16 +122,18 @@ describe('POST /slack/events', () => {
       expect(logged()).toEqual([{...FIELDS, channel, outcome: `ignored:${reason}`}])
     })
 
-    const accepted: [string, Record<string, unknown>][] = [
-      ['subtype file_share', {subtype: 'file_share'}],
-      ['subtype thread_broadcast', {subtype: 'thread_broadcast', thread_ts: '1764092000.000100'}],
-      ['a user from the same team', {user_team: 'T000TEST'}],
-      ['a second mapped channel', {channel: 'C000TEST2'}],
+    // A top-level message costs a second write: it claims its own thread (AC-18, AC-24).
+    const accepted: [string, Record<string, unknown>, number][] = [
+      ['subtype file_share', {subtype: 'file_share'}, 2],
+      ['subtype thread_broadcast', {subtype: 'thread_broadcast', thread_ts: '1764092000.000100'}, 1],
+      ['a user from the same team', {user_team: 'T000TEST'}, 2],
+      ['a second mapped channel', {channel: 'C000TEST2'}, 2],
     ]
-    test.each(accepted)('%s is recorded', async (_name, event) => {
+    test.each(accepted)('%s is recorded', async (_name, event, writes) => {
       const kv = fakeKv()
       expect((await send(messagePayload(event), kv)).status).toBe(200)
-      expect(kv.calls.put).toHaveLength(1)
+      expect(kv.calls.put).toHaveLength(writes)
+      expect(kv.calls.put[0]?.key.startsWith('msg:')).toBe(true)
       expect(logged().map((line) => line.outcome)).toEqual(['recorded'])
     })
   })
@@ -145,9 +148,9 @@ describe('POST /slack/events', () => {
 
       expect((await postEvent(first, env)).status).toBe(200)
       expect((await postEvent(retry, env)).status).toBe(200)
-      expect(kv.calls.put).toHaveLength(1)
+      expect(kv.calls.put).toHaveLength(2)
       expect(logged()).toEqual([
-        {...FIELDS, outcome: 'recorded'},
+        {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
         {...FIELDS, outcome: 'ignored:duplicate'},
       ])
     })
@@ -156,7 +159,7 @@ describe('POST /slack/events', () => {
       const kv = fakeKv()
       await send(messagePayload(), kv)
       await send(messagePayload({}, {event_id: 'Ev000TEST2'}), kv)
-      expect(kv.calls.put).toHaveLength(1)
+      expect(kv.calls.put).toHaveLength(2)
     })
   })
 
@@ -216,16 +219,16 @@ describe('POST /slack/events', () => {
     test('a failing dedupe read is logged as kv_limit and the message is still recorded', async () => {
       const kv = fakeKv({get: true})
       expect((await send(messagePayload(), kv)).status).toBe(200)
-      expect(kv.calls.put).toHaveLength(1)
+      expect(kv.calls.put).toHaveLength(2)
       expect(logged()).toEqual([
         {...FIELDS, outcome: 'kv_limit'},
-        {...FIELDS, outcome: 'recorded'},
+        {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
       ])
     })
   })
 
   describe('message record (AC-18)', () => {
-    test('a top-level message is one write of msg:<UTC date>:<channel>:<ts> with the ledger line', async () => {
+    test('a top-level message writes its msg:<UTC date>:<channel>:<ts> record with the ledger line', async () => {
       const kv = fakeKv()
       expect((await send(messagePayload(), kv)).status).toBe(200)
 
@@ -241,6 +244,8 @@ describe('POST /slack/events', () => {
               at: '2025-11-25T17:40:00Z',
               event: 'route',
               id: `C000TEST:${TS}`,
+              ws: 'root',
+              via: 'channel',
               channel: 'C000TEST',
               ts: TS,
               thread_ts: TS,
@@ -248,6 +253,7 @@ describe('POST /slack/events', () => {
             },
           },
         },
+        {key: `thread:C000TEST:${TS}`, value: 'root', options: {expirationTtl: 30 * 24 * 60 * 60}},
       ])
     })
 
@@ -259,7 +265,12 @@ describe('POST /slack/events', () => {
       const kv = fakeKv()
       await send(messagePayload(event), kv)
       expect(kv.calls.put[0]?.key).toBe('msg:2025-11-25:C000TEST:1764092400.000200')
-      expect(kv.calls.put[0]?.options?.metadata).toMatchObject({event: 'reply', thread_ts: '1764092000.000100'})
+      expect(kv.calls.put[0]?.options?.metadata).toMatchObject({
+        event: 'reply',
+        ws: 'root',
+        via: 'channel',
+        thread_ts: '1764092000.000100',
+      })
     })
 
     test('a parent message whose thread_ts equals its ts is top-level', async () => {
@@ -284,6 +295,96 @@ describe('POST /slack/events', () => {
       for (const value of ['fake message text', 'fake-user-name', 'U000TEST']) {
         expect(logLines().join('\n')).not.toContain(value)
       }
+    })
+  })
+
+  describe('thread map (AC-24)', () => {
+    const ROOT_TS = '1764092000.000100'
+    const REPLY = {ts: '1764092400.000200', thread_ts: ROOT_TS}
+    const CLAIM_KEY = `thread:C000TEST:${ROOT_TS}`
+
+    test('a top-level message claims its own thread for the routed workstream, before the 200', async () => {
+      const kv = fakeKv()
+      expect((await send(messagePayload({text: 'forge: hello'}), kv)).status).toBe(200)
+      expect(kv.calls.put[1]).toEqual({
+        key: `thread:C000TEST:${TS}`,
+        value: 'forge',
+        options: {expirationTtl: 30 * 24 * 60 * 60},
+      })
+      expect(logged()).toEqual([{...FIELDS, outcome: 'recorded', ws: 'forge', via: 'prefix'}])
+    })
+
+    test('a reply in a claimed thread goes to the claimer, via thread (AC-23)', async () => {
+      const kv = fakeKv()
+      await kv.kv.put(CLAIM_KEY, 'forge')
+      expect((await send(messagePayload(REPLY), kv)).status).toBe(200)
+      expect(kv.calls.get).toContain(CLAIM_KEY)
+      expect(kv.calls.put[1]?.options?.metadata).toMatchObject({event: 'reply', ws: 'forge', via: 'thread'})
+      expect(logged()).toEqual([{...FIELDS, ts: REPLY.ts, outcome: 'recorded', ws: 'forge', via: 'thread'}])
+    })
+
+    test('replies never rewrite the claim, so its TTL runs out on its own', async () => {
+      const kv = fakeKv()
+      await kv.kv.put(CLAIM_KEY, 'forge')
+      await send(messagePayload(REPLY), kv)
+      expect(kv.calls.put.filter((put) => put.key === CLAIM_KEY)).toHaveLength(1)
+    })
+
+    test('a directive in a reply routes that message only and the claim is unchanged (AC-23)', async () => {
+      const kv = fakeKv()
+      await kv.kv.put(CLAIM_KEY, 'forge')
+      await send(messagePayload({...REPLY, text: 'root: one for root'}), kv)
+      expect(kv.calls.put[1]?.options?.metadata).toMatchObject({ws: 'root', via: 'prefix'})
+      expect(await kv.kv.get(CLAIM_KEY)).toBe('forge')
+
+      // The next plain reply still follows the claim.
+      await send(messagePayload({...REPLY, ts: '1764092400.000300'}), kv)
+      expect(kv.calls.put.at(-1)?.options?.metadata).toMatchObject({ws: 'forge', via: 'thread'})
+    })
+
+    test('a claim after the top-level write wins for the following replies', async () => {
+      const kv = fakeKv()
+      const env = fakeEnv({}, {BRIDGE_KV: kv.kv})
+      await send(messagePayload({ts: ROOT_TS}), kv)
+      expect(kv.calls.put[1]).toMatchObject({key: CLAIM_KEY, value: 'root'})
+
+      const claim = new Request('https://bridge.test/claim', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', Authorization: `Bearer ${FAKE_SECRETS.BRIDGE_TOKEN}`},
+        body: JSON.stringify({channel: 'C000TEST', thread_ts: ROOT_TS, ws: 'forge'}),
+      })
+      expect((await worker.fetch(claim, env, fakeCtx)).status).toBe(200)
+
+      await send(messagePayload(REPLY), kv)
+      expect(kv.calls.put.at(-1)?.options?.metadata).toMatchObject({ws: 'forge', via: 'thread'})
+    })
+
+    test('a failed claim read logs kv_limit and routes by channel', async () => {
+      const kv = fakeKv({get: true})
+      expect((await send(messagePayload(REPLY), kv)).status).toBe(200)
+      expect(logged()).toEqual([
+        {...FIELDS, ts: REPLY.ts, outcome: 'kv_limit'},
+        {...FIELDS, ts: REPLY.ts, outcome: 'kv_limit'},
+        {...FIELDS, ts: REPLY.ts, outcome: 'recorded', ws: 'root', via: 'channel'},
+      ])
+      expect(kv.calls.put).toHaveLength(1)
+    })
+
+    test('a failed claim write logs kv_limit and still records the message', async () => {
+      const kv = fakeKv()
+      const failingClaimWrites = {
+        ...kv.kv,
+        put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+          if (key.startsWith('thread:')) throw new Error('fake KV put failure')
+          return kv.kv.put(key, value, options)
+        },
+      } as KVNamespace
+      expect((await send(messagePayload(), {...kv, kv: failingClaimWrites})).status).toBe(200)
+      expect(logged()).toEqual([
+        {...FIELDS, outcome: 'kv_limit'},
+        {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
+      ])
+      expect(kv.calls.put).toHaveLength(1)
     })
   })
 })

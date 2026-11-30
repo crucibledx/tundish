@@ -6,6 +6,7 @@ import {jsonResponse, readBody} from '@infrastructure/http'
 import {logDecision} from '@infrastructure/logging'
 import {kvMessageStore} from '@infrastructure/message-store'
 import {createRouter} from '@infrastructure/router'
+import {kvThreadMap} from '@infrastructure/thread-map'
 
 export {RelayGate} from '@infrastructure/relay-gate'
 
@@ -28,7 +29,12 @@ const fetch = createRouter<Env>({
           timestamp: request.headers.get('X-Slack-Request-Timestamp'),
           signature: request.headers.get('X-Slack-Signature'),
         },
-        {config: loadConfig(env), store: kvMessageStore(env.BRIDGE_KV), log: (decision) => logDecision(decision)},
+        {
+          config: loadConfig(env),
+          store: kvMessageStore(env.BRIDGE_KV),
+          threads: kvThreadMap(env.BRIDGE_KV),
+          log: (decision) => logDecision(decision),
+        },
       )
       return jsonResponse(result.status, result.body)
     },
