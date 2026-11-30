@@ -2,8 +2,9 @@ export type KvPut = {key: string; value: string; options?: KVNamespacePutOptions
 export type KvCalls = {get: string[]; put: KvPut[]; list: unknown[]; delete: string[]}
 
 /** In-memory KV that records every call; `fail` makes that operation throw like an exhausted daily limit. */
-export function fakeKv(fail: {get?: boolean; put?: boolean} = {}) {
+export function fakeKv(fail: {get?: boolean; put?: boolean; list?: boolean} = {}, pageSize = 1000) {
   const values = new Map<string, string>()
+  const metadata = new Map<string, unknown>()
   const calls: KvCalls = {get: [], put: [], list: [], delete: []}
   const kv = {
     get: async (key: string) => {
@@ -15,14 +16,27 @@ export function fakeKv(fail: {get?: boolean; put?: boolean} = {}) {
       calls.put.push({key, value, options})
       if (fail.put) throw new Error('fake KV put failure')
       values.set(key, value)
+      metadata.set(key, options?.metadata)
     },
-    list: async (options: unknown) => {
+    list: async (options?: {prefix?: string; cursor?: string; limit?: number}) => {
       calls.list.push(options)
-      throw new Error('fake KV list is not implemented')
+      if (fail.list) throw new Error('fake KV list failure')
+      const limit = options?.limit ?? pageSize
+      const names = [...values.keys()].filter((key) => key.startsWith(options?.prefix ?? '')).sort()
+      const start = options?.cursor === undefined || options.cursor === '' ? 0 : Number(options.cursor)
+      const keys = names.slice(start, start + limit)
+      const complete = start + limit >= names.length
+      return {
+        keys: keys.map((name) => ({name, metadata: metadata.get(name)})),
+        list_complete: complete,
+        cursor: complete ? '' : String(start + limit),
+        cacheStatus: null,
+      }
     },
     delete: async (key: string) => {
       calls.delete.push(key)
       values.delete(key)
+      metadata.delete(key)
     },
   }
   const callCount = () => calls.get.length + calls.put.length + calls.list.length + calls.delete.length
