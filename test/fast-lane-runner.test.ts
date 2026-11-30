@@ -338,8 +338,13 @@ describe('fast-lane runner', () => {
     expect(auto).toBeGreaterThanOrEqual(0)
     expect(cmd[auto + 1]).toBe('medium')
 
-    const plist = readFileSync(join(import.meta.dir, '..', 'runner', 'com.crucible.fast-lane-runner.plist'), 'utf8')
+    const plist = readFileSync(
+      join(import.meta.dir, '..', 'runner', 'com.crucible.fast-lane-runner.daemon.plist'),
+      'utf8',
+    )
     expect(plist).toContain('<key>PATH</key>')
+    // A daemon, not an agent: the smith account has no GUI session, so it must run as smith via UserName.
+    expect(plist).toContain('<key>UserName</key>')
   })
 
   const TIMEOUT_BIN = [

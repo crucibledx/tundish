@@ -8,6 +8,8 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
 ## What it needs
 
 - macOS with the system `python3` (3.9+; stdlib only, nothing to install for Python itself).
+- sudo on the Mac mini, once, to install and bootstrap the LaunchDaemon. The runner itself runs as the
+  unprivileged smith user (`UserName` in the plist), not as root.
 - GNU `timeout` (coreutils) to bound every run at 300 s: TERM at the limit, KILL 10 s later. The runner
   resolves it in this order: `FAST_LANE_TIMEOUT_CMD` when set (empty disables the wrapper, a test hook),
   then `gtimeout` and `timeout` on PATH (`brew install coreutils` installs `gtimeout`), then
@@ -38,12 +40,18 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
 
 ```sh
 mkdir -p ~/.workstream/fast-lane
-cp runner/com.crucible.fast-lane-runner.plist ~/Library/LaunchAgents/
-# Adjust the two /Users/smith paths in the plist if the account or checkout differs.
-launchctl load ~/Library/LaunchAgents/com.crucible.fast-lane-runner.plist
+sudo cp runner/com.crucible.fast-lane-runner.daemon.plist /Library/LaunchDaemons/
+# Adjust the /Users/smith paths and UserName/GroupName if the account or checkout differs.
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.crucible.fast-lane-runner.daemon.plist
 ```
 
-The LaunchAgent starts the runner at login and restarts it if it crashes (KeepAlive, 10 s throttle).
+It is a LaunchDaemon, not a LaunchAgent, because the smith account has no GUI session on the Mac mini: a
+user-domain agent cannot be loaded headless, while a daemon with `UserName smith` runs the runner as smith
+at boot and restarts it if it crashes (KeepAlive, 10 s throttle). The plist sets `HOME`, `USER` and `PATH`
+so the runner and the `droid` it spawns resolve smith's home and `~/.local/bin` exactly as a login shell
+would. Replacing a user-domain LaunchAgent? Boot it out first
+(`launchctl bootout user/<uid>/com.crucible.fast-lane-runner`), or both pollers share the inbox and state
+directory and one message can spawn two droids.
 
 ## Operate
 
@@ -60,10 +68,10 @@ State lives in `~/.workstream/fast-lane/`:
 - `runs.jsonl` — one line per run: `wait_s` (Slack message to run start, the latency we care about),
   `outcome` (`done`, `timeout`, `failed:<rc>`, plus `adopted:exit` for a run a previous runner
   started and `lost` for one that died before this runner could adopt it), `duration_s`.
-- `exec.log` — droid output per run; `runner.log` — the runner's own stdout via the LaunchAgent.
+- `exec.log` — droid output per run; `runner.log` — the runner's own stdout via the LaunchDaemon.
 
-Logs: `tail -f ~/.workstream/fast-lane/runner.log`. Unload with
-`launchctl unload ~/Library/LaunchAgents/com.crucible.fast-lane-runner.plist`.
+Logs: `tail -f ~/.workstream/fast-lane/runner.log`. Stop with
+`sudo launchctl bootout system/com.crucible.fast-lane-runner`; start again with the bootstrap command above.
 
 ## Test hooks (used by `test/fast-lane-runner.test.ts`)
 

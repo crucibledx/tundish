@@ -8,7 +8,7 @@ answer Nazar in the Slack thread, and the droid forwards the message to the work
 
 State lives under ~/.workstream/fast-lane/ (FAST_LANE_STATE_DIR overrides it):
   cursor      last acked inbox id; polling resumes after it, so a restart never re-reads old entries
-  STOP        touch this file to idle the runner (the LaunchAgent keeps it alive; it just skips)
+  STOP        touch this file to idle the runner (the LaunchDaemon keeps it alive; it just skips)
   active/     one directory per running droid exec, at most two (the semaphore)
   handled/    one marker per processed envelope (<channel>-<ts>): the run's pid while it is live,
               "done" afterwards; a redelivery of a done or live envelope is acked, never re-run

@@ -4,15 +4,27 @@
 <dict>
 	<key>Label</key>
 	<string>com.crucible.fast-lane-runner</string>
+	<key>UserName</key>
+	<string>smith</string>
+	<key>GroupName</key>
+	<string>staff</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/bin/python3</string>
 		<string>/Users/smith/crucible-agents/tundish/runner/fast-lane-runner.py</string>
 	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/smith/crucible-agents</string>
 	<key>EnvironmentVariables</key>
 	<dict>
+		<key>HOME</key>
+		<string>/Users/smith</string>
+		<key>USER</key>
+		<string>smith</string>
 		<key>PATH</key>
-		<string>/Users/smith/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+		<string>/Users/smith/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>FAST_LANE_BRIDGE_JSON</key>
+		<string>/Users/smith/crucible-agents/.workstream/bridge.json</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>
