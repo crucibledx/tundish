@@ -39,6 +39,18 @@ export function reserveCall(store: ReserveStore, nowMs: number): ReserveResult {
   return {ok: true}
 }
 
+/** An in-memory store, for the class's tests (AC-30) and the test double of the binding. */
+export function memoryReserveStore(): ReserveStore {
+  const hours = new Map<string, number>()
+  return {
+    count: (hour) => hours.get(hour) ?? 0,
+    increment: (hour) => hours.set(hour, (hours.get(hour) ?? 0) + 1),
+    deleteBefore: (hour) => {
+      for (const key of [...hours.keys()]) if (key < hour) hours.delete(key)
+    },
+  }
+}
+
 function sqlReserveStore(sql: SqlStorage): ReserveStore {
   sql.exec('CREATE TABLE IF NOT EXISTS reservations (hour TEXT PRIMARY KEY, count INTEGER NOT NULL)')
   return {

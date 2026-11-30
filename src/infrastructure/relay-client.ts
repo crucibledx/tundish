@@ -1,11 +1,11 @@
 export type RelayResult =
-  {type: 'accepted'; status: number} |
+  | {type: 'accepted'; status: number}
   /** 5xx, network error or timeout: retried, then pending. */
-  {type: 'retryable'; status?: number} |
+  | {type: 'retryable'; status?: number}
   /** 429: straight to pending, no retry. */
-  {type: 'ratelimited'} |
+  | {type: 'ratelimited'}
   /** 401, 404, 413 and any other 4xx: give up at once. */
-  {type: 'permanent'; status: number}
+  | {type: 'permanent'; status: number}
 
 export function classifyStatus(status: number): RelayResult {
   if (status >= 200 && status < 300) return {type: 'accepted', status}
