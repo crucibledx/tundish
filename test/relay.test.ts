@@ -101,6 +101,58 @@ describe('relay delivery (AC-28, AC-29)', () => {
     expect(texts).toContain('Could not reach Forge yet, retrying.')
   })
 
+  test('a retry that would push the pending write and notice past the deadline goes to pending instead', async () => {
+    // Attempts of 5 s and 1 s: the 6 s wait plus a 5 s attempt plus finalization would end past t=20 s.
+    let calls = 0
+    const fake = fakeDelivery({
+      fetch: (call) => {
+        if (call.url.includes('slack.com')) return Response.json({ok: true})
+        calls += 1
+        fake.advance(calls === 1 ? 5_000 : 1_000)
+        return Promise.reject(new DOMException('The operation timed out', 'TimeoutError'))
+      },
+    })
+    restore = fake.restore
+    expect(await deliver(fake.deps, message(), FORGE)).toBe('pending')
+    expect(relayPosts(fake.network.calls)).toHaveLength(2)
+    expect(fake.sleeps).toEqual([2_000])
+    // Pending at t=8 s, so the pending write and the D2 notice finish well inside the response budget.
+    expect(fake.deps.now()).toBe(NOW_MS + 8_000)
+    expect(fake.kv.calls.put.map((put) => put.key)).toEqual(['pending:C000TEST:1764092400.000100'])
+    expect(slackCalls(fake.network.calls).map((call) => call.body?.text)).toContain(
+      'Could not reach Forge yet, retrying.',
+    )
+  })
+
+  test('users.info and the gate call count toward the deadline', async () => {
+    const fake = fakeDelivery({
+      fetch: (call) => {
+        if (call.url.includes('slack.com/api/users.info')) {
+          fake.advance(3_000)
+          return Promise.reject(new DOMException('The operation timed out', 'TimeoutError'))
+        }
+        if (call.url.includes('slack.com')) return Response.json({ok: true})
+        fake.advance(5_000)
+        return Promise.reject(new DOMException('The operation timed out', 'TimeoutError'))
+      },
+    })
+    restore = fake.restore
+    const reserve = fake.deps.gate.reserve
+    fake.deps.gate = {
+      reserve: async (ws, nowMs) => {
+        fake.advance(2_000)
+        return reserve(ws, nowMs)
+      },
+    }
+    expect(await deliver(fake.deps, message(), FORGE)).toBe('pending')
+    // 3 s users.info + 2 s reserve + one 5 s attempt: pending at t=10 s; the retry would end past t=20 s.
+    expect(relayPosts(fake.network.calls)).toHaveLength(1)
+    expect(fake.deps.now()).toBe(NOW_MS + 10_000)
+    const outcomes = fake.logs.map((line) => line.outcome)
+    expect(outcomes).toContain('failed') // the users.info call
+    expect(outcomes).toContain('pending')
+  })
+
   test('429 goes straight to pending without a retry', async () => {
     const fake = fakeDelivery({
       fetch: (call) => (call.url.includes('slack.com') ? Response.json({ok: true}) : new Response('{}', {status: 429})),

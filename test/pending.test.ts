@@ -51,6 +51,49 @@ describe('pending cron (AC-31)', () => {
     expect(await stored(fake, '1764092400.000107')).not.toBeNull()
   })
 
+  test('the oldest message goes first across channels, not the lexicographically first key', async () => {
+    const fake = fakeDelivery()
+    restore = fake.restore
+    // Eight newer messages in a channel whose keys sort before C000TEST's.
+    for (let i = 0; i < 8; i++) {
+      const newer = relayEnvelope(
+        message({channel: 'C000AAAA', ts: `1764092500.00010${i}`}),
+        {ws: 'forge', kind: 'top'},
+        'Fake Display',
+      )
+      await seed(fake, newer.ts, newer)
+    }
+    // One older message in C000TEST: a key sort would starve it behind all eight.
+    const older = relayEnvelope(message({ts: '1764092300.000100'}), {ws: 'forge', kind: 'top'}, 'Fake Display')
+    await seed(fake, older.ts, older)
+
+    await retryPending(fake.deps)
+
+    expect(relayPosts(fake.network.calls)).toHaveLength(8)
+    expect(fake.kv.calls.delete).toContain(KEY(older.ts))
+    // The newest message of the other channel waits for the next run.
+    expect(await fake.kv.kv.get('pending:C000AAAA:1764092500.000107')).not.toBeNull()
+  })
+
+  test('a re-routed entry logs and alerts the workstream it went to, also on a permanent failure', async () => {
+    const fake = fakeDelivery({
+      fetch: (call) => (call.url.includes('slack.com') ? Response.json({ok: true}) : new Response('{}', {status: 401})),
+    })
+    restore = fake.restore
+    const ember = relayEnvelope(message({text: 'ember: hi'}), {ws: 'ember', kind: 'top'}, 'Fake Display')
+    await seed(fake, ember.ts, ember)
+
+    await retryPending(fake.deps)
+
+    // Ember was re-routed to Root and Root's relay failed: the notice, the alert and the log name Root.
+    const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
+    expect(texts).toContain('Could not deliver this to Root. The maintainers have been told.')
+    expect(texts).not.toContain('Could not deliver this to Ember. The maintainers have been told.')
+    expect(texts).toContain('Slack bridge: could not deliver 1 message(s) to Root. Check its relay.')
+    expect(fake.logs).toContainEqual({channel: 'C000TEST', ts: ember.ts, ws: 'root', outcome: 'failed', status: 401})
+    expect(fake.kv.calls.delete).toEqual([KEY(ember.ts)])
+  })
+
   test('an entry past its deadline gets the give-up notice and is deleted, even one only ever budget-held', async () => {
     const fake = fakeDelivery()
     restore = fake.restore
@@ -79,6 +122,7 @@ describe('pending cron (AC-31)', () => {
     const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
     expect(texts).toContain('Sent to Root.')
     expect(texts).toContain('Ember is not connected yet; sent to Root.')
+    expect(fake.logs).toContainEqual({channel: 'C000TEST', ts: ember.ts, ws: 'root', outcome: 'delivered', status: 200})
     expect(fake.kv.calls.delete).toEqual([KEY(ember.ts)])
   })
 

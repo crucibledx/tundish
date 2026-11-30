@@ -13,8 +13,11 @@ export type SlackClient = {
   /** A thread reply when threadTs is set, else a top-level post. Throws on failure; callers log, never retry. */
   postMessage(channel: string, text: string, threadTs?: string): Promise<void>
   addReaction(channel: string, ts: string, name: string): Promise<void>
-  /** Display name, else real name, else the user id when users.info fails or times out (AC-33). */
-  userName(userId: string): Promise<string>
+  /**
+   * Display name, else real name, else the user id when users.info fails or times out (AC-33). A failing call is
+   * reported once through onFailure, so the caller logs it like any failing Slack call (AC-32).
+   */
+  userName(userId: string, onFailure?: () => void): Promise<string>
 }
 
 /** The Slack Web API with the bot token; every call times out after 3 s. */
@@ -34,9 +37,10 @@ export function webApiClient(token: string, fetchImpl: typeof fetch = fetch, tim
     postMessage: (channel, text, threadTs) =>
       call('chat.postMessage', threadTs === undefined ? {channel, text} : {channel, text, thread_ts: threadTs}),
     addReaction: (channel, ts, name) => call('reactions.add', {channel, timestamp: ts, name}),
-    userName: async (userId) => {
+    userName: async (userId, onFailure) => {
       const cached = userNameCache.get(userId)
       if (cached !== undefined) return cached
+      let failed = true
       try {
         const response = await fetchImpl(`${SLACK_API}/users.info?user=${encodeURIComponent(userId)}`, {
           headers: {Authorization: `Bearer ${token}`},
@@ -52,12 +56,14 @@ export function webApiClient(token: string, fetchImpl: typeof fetch = fetch, tim
           const real = profile?.real_name ?? ''
           const name = display !== '' ? display : real !== '' ? real : userId
           // Only a good answer is cached; a failed or slow users.info falls back to the user id (AC-33).
+          failed = false
           userNameCache.set(userId, name)
           return name
         }
       } catch {
         // Fall through to the user id.
       }
+      if (failed) onFailure?.()
       return userId
     },
   }

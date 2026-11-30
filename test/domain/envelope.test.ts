@@ -68,6 +68,13 @@ describe('relay envelope (AC-27)', () => {
     expect(envelope.text.endsWith('… [truncated, see the Slack thread]')).toBe(true)
   })
 
+  test('a surrogate pair at the truncation boundary is kept whole', () => {
+    const text = `${'a'.repeat(MAX_TEXT_CHARS - 1)}😀tail`
+    expect(relayEnvelope(message({text}), FORGE, 'Fake Display').text).toBe(
+      `${'a'.repeat(MAX_TEXT_CHARS - 1)}😀${TRUNCATION_MARKER}`,
+    )
+  })
+
   test('text of exactly 16,000 characters is not truncated', () => {
     const text = 'a'.repeat(MAX_TEXT_CHARS)
     expect(relayEnvelope(message({text}), FORGE, 'Fake Display').text).toBe(text)

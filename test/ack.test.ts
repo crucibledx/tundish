@@ -106,6 +106,6 @@ describe('acks and notices (AC-32)', () => {
     restore = fake.restore
     expect(await deliver(fake.deps, message(), FORGE_TOP)).toBe('delivered')
     expect(slackCalls(fake.network.calls)).toHaveLength(2) // users.info, then one chat.postMessage attempt
-    expect(fake.logs.map((line) => line.outcome)).toEqual(['delivered', 'failed'])
+    expect(fake.logs.map((line) => line.outcome)).toEqual(['failed', 'delivered', 'failed']) // users.info, relay, ack
   })
 })

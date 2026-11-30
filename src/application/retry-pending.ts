@@ -35,8 +35,15 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
   }
   const nowIso = new Date(deps.now()).toISOString()
   const expiredFirst = (key: {deadline: string}) => (key.deadline <= nowIso ? 0 : 1)
+  // The message ts ends the key (pending:<channel>:<ts>), so the oldest message sorts first across channels.
+  const messageTs = (key: {key: string}) => key.key.slice(key.key.lastIndexOf(':') + 1)
   const batch = keys
-    .sort((a, b) => expiredFirst(a) - expiredFirst(b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .sort((a, b) => {
+      const byExpiry = expiredFirst(a) - expiredFirst(b)
+      if (byExpiry !== 0) return byExpiry
+      const [ta, tb] = [messageTs(a), messageTs(b)]
+      return ta < tb ? -1 : ta > tb ? 1 : 0
+    })
     .slice(0, MAX_PER_RUN)
 
   const givenUp = new Map<Workstream, number>()
@@ -71,11 +78,13 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
     if (target === undefined) continue
     const out = {...envelope, ws: target}
 
+    // From here the outcome belongs to the workstream the envelope goes to (the re-routed target included).
+    const outFields = {channel: out.channel, ts: out.ts, ws: out.ws}
     let reserved
     try {
       reserved = await deps.gate.reserve(target, deps.now())
     } catch {
-      deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
+      deps.log({...outFields, outcome: OUTCOMES.KV_LIMIT})
       await keepPending(deps, key, entry, new Date(deps.now() + timing.retryPendingMs).toISOString())
       continue
     }
@@ -90,28 +99,28 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
     const result = await postRelay(deps.fetch, url, secret, JSON.stringify(out), timing.attemptTimeoutMs)
 
     if (result.type === 'accepted') {
-      deps.log({...fields, outcome: OUTCOMES.DELIVERED, status: result.status})
+      deps.log({...outFields, outcome: OUTCOMES.DELIVERED, status: result.status})
       await ack(deps, out, 'channel', unconnected)
       try {
         await deps.pending.delete(key)
       } catch {
-        deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
+        deps.log({...outFields, outcome: OUTCOMES.KV_LIMIT})
       }
       continue
     }
     if (result.type === 'permanent') {
-      deps.log({...fields, outcome: OUTCOMES.FAILED, status: result.status})
-      await giveUp(deps, envelope)
-      givenUp.set(envelope.ws, (givenUp.get(envelope.ws) ?? 0) + 1)
+      deps.log({...outFields, outcome: OUTCOMES.FAILED, status: result.status})
+      await giveUp(deps, out, 'channel')
+      givenUp.set(out.ws, (givenUp.get(out.ws) ?? 0) + 1)
       try {
         await deps.pending.delete(key)
       } catch {
-        deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
+        deps.log({...outFields, outcome: OUTCOMES.KV_LIMIT})
       }
       continue
     }
     // Retryable (5xx, network, timeout, 429): keep the entry until its deadline.
-    deps.log({...fields, outcome: OUTCOMES.PENDING, status: result.type === 'retryable' ? result.status : 429})
+    deps.log({...outFields, outcome: OUTCOMES.PENDING, status: result.type === 'retryable' ? result.status : 429})
     await keepPending(deps, key, entry, new Date(deps.now() + timing.retryPendingMs).toISOString())
   }
   if (givenUp.size > 0) await alertGiveUps(deps, givenUp)

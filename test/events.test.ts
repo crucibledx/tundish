@@ -419,6 +419,7 @@ describe('POST /slack/events', () => {
         {...FIELDS, ts: REPLY.ts, outcome: 'kv_limit'},
         {...FIELDS, ts: REPLY.ts, outcome: 'kv_limit'},
         {...FIELDS, ts: REPLY.ts, outcome: 'recorded', ws: 'root', via: 'channel'},
+        {...FIELDS, ts: REPLY.ts, outcome: 'delivered', ws: 'root', via: 'channel', status: 200},
       ])
       expect(kv.calls.put[0]?.options?.metadata).toMatchObject({ws: 'root', via: 'channel'})
     })
@@ -471,6 +472,23 @@ describe('POST /slack/events', () => {
       await send(messagePayload())
       expect(envelope()).toMatchObject({user_name: 'U000TEST', user: 'U000TEST'})
       expect(logLines().join('\n')).not.toContain('U000TEST')
+      // The failing Slack call is logged and the delivery still succeeds (AC-32).
+      expect(logged()).toContainEqual({...FIELDS, outcome: 'failed', ws: 'root', via: 'channel'})
+      expect(logged()).toContainEqual(DELIVERED)
+    })
+
+    test('a users.info timeout falls back the same way and logs the failed call', async () => {
+      network.restore()
+      network = stubFetch((call) =>
+        call.url.includes('slack.com/api/users.info')
+          ? Promise.reject(new DOMException('The operation timed out', 'TimeoutError'))
+          : okFetch(call),
+      )
+      await send(messagePayload())
+      expect(envelope()).toMatchObject({user_name: 'U000TEST', user: 'U000TEST'})
+      expect(logLines().join('\n')).not.toContain('U000TEST')
+      expect(logged()).toContainEqual({...FIELDS, outcome: 'failed', ws: 'root', via: 'channel'})
+      expect(logged()).toContainEqual(DELIVERED)
     })
   })
 })

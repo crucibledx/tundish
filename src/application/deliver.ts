@@ -15,7 +15,10 @@ export type DeliveryTiming = {
   attemptTimeoutMs: number
   /** Waits before the retries, in order (2 s and 6 s). */
   retryDelaysMs: number[]
-  /** A retry is skipped when its attempt could not finish within this of the response (20 s). */
+  /**
+   * A retry is skipped when its attempt plus the finalization (the pending write and the D2 notice, whose Slack
+   * call times out after 3 s) could not finish within this of the response (20 s, AC-29).
+   */
   deadlineMs: number
   /** A kept pending entry is retried no sooner than this (the next cron run). */
   retryPendingMs: number
@@ -45,6 +48,9 @@ export type DeliveryDeps = {
 }
 
 type LogFields = Pick<Decision, 'event_id' | 'channel' | 'ts' | 'ws' | 'via'>
+
+/** Room the last retry leaves for the pending write and the D2 notice (a Slack call times out after 3 s). */
+const FINALIZE_MS = 4_000
 
 const inMs = (deps: DeliveryDeps, ms: number): string => new Date(deps.now() + ms).toISOString()
 
@@ -77,7 +83,11 @@ export async function ack(
   }
 }
 
-/** One alert per workstream per UTC hour, in the first channel mapped to root (D2). */
+/**
+ * One alert per workstream per UTC hour, in the first channel mapped to root (D2). The spec prescribes the KV key;
+ * the check-and-mark is best-effort under concurrency (a simultaneous give-up could double-post), which the spec's
+ * at-most-once phrasing accepts.
+ */
 export async function alertGiveUps(deps: DeliveryDeps, counts: ReadonlyMap<Workstream, number>): Promise<void> {
   const rootChannel = Object.entries(deps.config.channelMap).find(([, ws]) => ws === 'root')?.[0]
   if (rootChannel === undefined) return
@@ -152,6 +162,8 @@ export async function deliverEnvelope(
   unconnected: Workstream | undefined,
   timing: DeliveryTiming = DEFAULT_TIMING,
   eventId?: string,
+  /** The response budget measured from the start of deliver, so users.info and the gate call count too. */
+  deadlineAt?: number,
 ): Promise<'delivered' | 'pending' | 'failed'> {
   const fields: LogFields = {event_id: eventId, channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
   let reserved
@@ -173,7 +185,7 @@ export async function deliverEnvelope(
   }
 
   const body = JSON.stringify(envelope)
-  const deadline = deps.now() + timing.deadlineMs
+  const deadline = deadlineAt ?? deps.now() + timing.deadlineMs
   for (let attempt = 0; ; attempt++) {
     const result = await postRelay(deps.fetch, target.url, target.secret, body, timing.attemptTimeoutMs)
     if (result.type === 'accepted') {
@@ -188,7 +200,7 @@ export async function deliverEnvelope(
       return 'failed'
     }
     const delay = result.type === 'ratelimited' ? undefined : timing.retryDelaysMs[attempt]
-    if (delay === undefined || deps.now() + delay + timing.attemptTimeoutMs > deadline) {
+    if (delay === undefined || deps.now() + delay + timing.attemptTimeoutMs + FINALIZE_MS > deadline) {
       return holdAsPending(deps, envelope, via, attempt + 1, inMs(deps, timing.retryPendingMs), undefined, timing)
     }
     await deps.sleep(delay)
@@ -203,7 +215,15 @@ export async function deliver(
   eventId?: string,
   timing: DeliveryTiming = DEFAULT_TIMING,
 ): Promise<'delivered' | 'pending' | 'failed'> {
-  const userName = await deps.slack.userName(message.user)
+  const deadlineAt = deps.now() + timing.deadlineMs
+  const fields: LogFields = {
+    event_id: eventId,
+    channel: message.channel,
+    ts: message.ts,
+    ws: decision.ws,
+    via: decision.via,
+  }
+  const userName = await deps.slack.userName(message.user, () => deps.log({...fields, outcome: OUTCOMES.FAILED}))
   const envelope = relayEnvelope(message, {ws: decision.ws, kind: decision.kind}, userName)
-  return deliverEnvelope(deps, envelope, decision.via, decision.unconnected, timing, eventId)
+  return deliverEnvelope(deps, envelope, decision.via, decision.unconnected, timing, eventId, deadlineAt)
 }
