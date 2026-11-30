@@ -1,10 +1,11 @@
 import {checkHealth} from '@application/check-health'
 import {handleSlackEvent} from '@application/handle-slack-event'
+import {readLedger} from '@application/read-ledger'
 import {loadConfig} from '@infrastructure/config'
 import type {Env} from '@infrastructure/env'
 import {jsonResponse, readBody} from '@infrastructure/http'
 import {logDecision} from '@infrastructure/logging'
-import {kvMessageStore} from '@infrastructure/message-store'
+import {kvLedgerReader, kvMessageStore} from '@infrastructure/message-store'
 import {createRouter} from '@infrastructure/router'
 
 export {RelayGate} from '@infrastructure/relay-gate'
@@ -17,6 +18,16 @@ const fetch = createRouter<Env>({
       const report = checkHealth(loadConfig(env))
       return jsonResponse(report.status, report.body)
     },
+  },
+  '/ledger': {
+    GET: (request, env) =>
+      readLedger(
+        {
+          authorization: request.headers.get('Authorization'),
+          since: new URL(request.url).searchParams.get('since'),
+        },
+        {config: loadConfig(env), reader: kvLedgerReader(env.BRIDGE_KV)},
+      ).then((result) => jsonResponse(result.status, result.body)),
   },
   '/slack/events': {
     POST: async (request, env) => {

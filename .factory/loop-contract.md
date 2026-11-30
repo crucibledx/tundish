@@ -11,6 +11,9 @@ Read by the Crucible loop agents (`implement-spec`, `verifier`, `spec-writer`). 
   - tests: `bun test`;
   - build: `bun run build` (`wrangler deploy --dry-run --outdir dist`, deploys nothing);
   - workflows: `actionlint .github/workflows/*.yml`;
+  - ledger compatibility (CI job `ledger-compat`, AC-38): `bun scripts/ledger-compat.ts` prints the lines
+    `GET /ledger` returns for fixed records; the job runs factory-loop's `slack_usage.py` (pinned commit) on
+    them and compares stdout and stderr with `test/compat/ledger-usage.expected.txt`;
   - JSON: `python3 -m json.tool .factory/settings.json`.
 - **Commit style:** `chore: ...`, `feat: ...`, `fix: ...`, `docs: ...`, `spec(NNNN): ...`, matching `git log`.
 - **Specs:** `specs/NNNN-slug.md`, see `crucibledx/hq` `specs/README.md`.
