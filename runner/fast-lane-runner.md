@@ -19,15 +19,15 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
   dying by signal, which is expected.
 - `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
   Slack connector configured (the reply is posted through it). The default command runs `droid exec` with
-  `--auto medium`: the reply posts through the Slack connector and runs `forward.py`, and `--auto low`
-  refuses those writes, so every run would fail with "insufficient permission to proceed".
+  `--auto high`: `--auto medium` auto-cancels the Slack connector post (observed live: "Slack reply was
+  cancelled") and `--auto low` refuses those writes, so lower levels reduce the lane to forward-only.
 - droid auth for non-interactive spawns. Every `/Library/LaunchDaemons` plist is world-readable (644), so
-  the daemon plist must never carry `FACTORY_API_KEY` or any token. Auth lives in mode-600 files under
-  `~/.factory/fast-lane/` (`api-key`, `api-base-url`) that a `~/.local/bin/droid` shim injects into the
-  environment at spawn — the same pattern `dev.crucibledx.droid-daemon` uses with its
-  `~/.config/droid/daemon.env` wrapper. Rotating the key is a Nazar credential change: ask him in the
-  fast-lane Slack thread (ts 1796051444.764389) with the exact steps and the file path, never the value;
-  the shim picks the new file up on the next spawn, no daemon restart needed.
+  the daemon plist must never carry `FACTORY_API_KEY` or any token. Instead the runner exports
+  `~/.config/droid/daemon.env` (mode 600) into each `droid exec` child's environment at spawn — the same
+  file the `~/.local/bin/droid-daemon` wrapper sources, so the fast lane and the daemon share one
+  credential. Rotating the key is a Nazar credential change: ask him in the fast-lane Slack thread
+  (ts 1796051444.764389) with the exact steps and the file path, never the value; the runner reads the
+  file at each spawn, so no daemon restart is needed.
 - `~/crucible-agents/.workstream/bridge.json` with all four fields (the daemon plist deliberately points
   the runner at it via `FAST_LANE_BRIDGE_JSON` — the configuration's canonical home on the Mac mini;
   without that override the runner would fall back to `~/.workstream/bridge.json`):
