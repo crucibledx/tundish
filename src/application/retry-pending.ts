@@ -3,7 +3,15 @@ import {OUTCOMES} from '@infrastructure/logging'
 import type {PendingEntry} from '@infrastructure/pending-store'
 import {postRelay} from '@infrastructure/relay-client'
 
-import {ack, alertGiveUps, DEFAULT_TIMING, type DeliveryDeps, type DeliveryTiming, giveUp} from './deliver'
+import {
+  ack,
+  alertGiveUps,
+  DEFAULT_TIMING,
+  type DeliveryDeps,
+  type DeliveryTiming,
+  giveUp,
+  legacyInstantAck,
+} from './deliver'
 
 /** At most 8 entries per run: the free plan allows 50 subrequests (AC-31). */
 const MAX_PER_RUN = 8
@@ -116,6 +124,7 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
 
     if (result.type === 'accepted') {
       deps.log({...outFields, outcome: OUTCOMES.DELIVERED, status: result.status})
+      await legacyInstantAck(deps, out, 'channel', entry.instant_ack_attempted)
       await ack(deps, out, 'channel', unconnected)
       try {
         await deps.pending.delete(key)

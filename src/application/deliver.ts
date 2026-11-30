@@ -114,6 +114,23 @@ export async function alertGiveUps(deps: DeliveryDeps, counts: ReadonlyMap<Works
   }
 }
 
+/**
+ * A pending entry stored before the instant ack existed owes it on the first successful retry; entries stored
+ * since carry the marker and are skipped, so a top-level message is never acked twice (D1).
+ */
+export async function legacyInstantAck(
+  deps: DeliveryDeps,
+  envelope: Envelope,
+  via: string,
+  attempted: boolean | undefined,
+): Promise<void> {
+  if (envelope.kind !== 'top' || attempted === true) return
+  const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
+  await notice(deps, fields, () =>
+    deps.slack.postMessage(envelope.channel, NOTICES.instantAck(envelope.ws), envelope.thread_ts),
+  )
+}
+
 /** The give-up notice; the caller deletes the pending entry and posts the alert. */
 export async function giveUp(deps: DeliveryDeps, envelope: Envelope, via?: string): Promise<void> {
   const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
@@ -142,6 +159,7 @@ async function holdAsPending(
       not_before: notBefore,
       deadline: inMs(deps, timing.pendingDeadlineMs),
       unconnected,
+      instant_ack_attempted: envelope.kind === 'top',
     })
   } catch {
     deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})

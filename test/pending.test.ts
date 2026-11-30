@@ -19,13 +19,14 @@ async function seed(
   fake: ReturnType<typeof fakeDelivery>,
   ts: string,
   envelope: Envelope,
-  schedule: {attempts?: number; not_before?: string; deadline?: string} = {},
+  schedule: {attempts?: number; not_before?: string; deadline?: string; instant_ack_attempted?: boolean} = {},
 ): Promise<void> {
   const entry: PendingEntry = {
     envelope,
     attempts: schedule.attempts ?? 0,
     not_before: schedule.not_before ?? iso(NOW_MS - 60_000),
     deadline: schedule.deadline ?? iso(NOW_MS + HOUR),
+    instant_ack_attempted: schedule.instant_ack_attempted,
   }
   await fake.deps.pending.put(envelope.channel, ts, entry)
 }
@@ -200,7 +201,7 @@ describe('pending cron (AC-31)', () => {
       'Fake Display',
     )
     await seed(fake, reply.ts, reply)
-    await seed(fake, TOP.ts, TOP)
+    await seed(fake, TOP.ts, TOP, {instant_ack_attempted: true})
 
     await retryPending(fake.deps)
 
@@ -212,7 +213,24 @@ describe('pending cron (AC-31)', () => {
     })
     const texts = slack.map((call) => call.body?.text)
     expect(texts.some((text) => typeof text === 'string' && text.startsWith('Sent to '))).toBe(false)
+    expect(texts.some((text) => typeof text === 'string' && text.startsWith('Got it, routed to '))).toBe(false)
     expect(fake.kv.calls.delete.sort()).toEqual([KEY(reply.ts), KEY(TOP.ts)].sort())
+  })
+
+  test('a legacy entry stored before the instant ack gets it once, on the retry that succeeds (D1)', async () => {
+    const fake = fakeDelivery()
+    restore = fake.restore
+    // No instant_ack_attempted marker: this entry predates the instant ack and never got one.
+    await seed(fake, TOP.ts, TOP)
+
+    await retryPending(fake.deps)
+
+    const acks = slackCalls(fake.network.calls).filter(
+      (call) => typeof call.body?.text === 'string' && call.body.text.startsWith('Got it, routed to '),
+    )
+    expect(acks).toHaveLength(1)
+    expect(acks[0]?.body).toMatchObject({text: 'Got it, routed to Forge. It will answer here.', thread_ts: TOP.ts})
+    expect(fake.kv.calls.delete).toEqual([KEY(TOP.ts)])
   })
 
   test('the cron never follows a redirect either: the 302 gives up at once', async () => {

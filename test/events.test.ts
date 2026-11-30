@@ -339,13 +339,32 @@ describe('POST /slack/events', () => {
         .filter((call) => call.method === 'chat.postMessage')
         .map((call) => call.body)
 
-    test('a routed top-level message is answered at once, naming the workstream', async () => {
+    test('a routed top-level message is answered at once, naming the workstream, before the relay attempt', async () => {
       expect((await send(messagePayload({text: 'forge: hello'}), fakeKv())).status).toBe(200)
       expect(postTexts()).toContainEqual({
         channel: 'C000TEST',
         text: 'Got it, routed to Forge. It will answer here.',
         thread_ts: TS,
       })
+      // "At once" means before the relay attempt, not just before send() returns.
+      const ackIndex = network.calls.findIndex((call) => call.url.includes('slack.com/api/chat.postMessage'))
+      const relayIndex = network.calls.findIndex((call) => !call.url.includes('slack.com'))
+      expect(ackIndex).toBeGreaterThanOrEqual(0)
+      expect(relayIndex).toBeGreaterThan(ackIndex)
+    })
+
+    test('a failing instant ack is logged, not retried, and never blocks delivery (AC-32)', async () => {
+      network.restore()
+      network = stubFetch((call) =>
+        call.url.includes('slack.com/api/chat.postMessage')
+          ? Response.json({ok: false, error: 'channel_not_found'})
+          : okFetch(call),
+      )
+      await send(messagePayload(), fakeKv())
+      const attempts = slackCalls(network.calls).filter((call) => call.method === 'chat.postMessage')
+      expect(attempts).toHaveLength(1)
+      expect(logged()).toContainEqual({...FIELDS, outcome: 'failed', ws: 'root', via: 'channel'})
+      expect(logged()).toContainEqual(DELIVERED)
     })
 
     test('the instant ack replaces the post-acceptance reply: no "Sent to" after the 2xx', async () => {
