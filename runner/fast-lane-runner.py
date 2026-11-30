@@ -101,7 +101,13 @@ def call_bridge(url: str, token: str, method: str, path: str, body: Optional[dic
         url + path,
         method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+        # The default Python-urllib agent is 403'd by Cloudflare's bot filtering before the worker
+        # ever sees the token; any explicit agent passes.
+        headers={
+            'Authorization': f'Bearer {token}',
+            'Content-Type': 'application/json',
+            'User-Agent': 'crucible-fast-lane-runner/1.0',
+        },
     )
     with request.urlopen(req, timeout=HTTP_S) as res:
         return json.loads(res.read())
