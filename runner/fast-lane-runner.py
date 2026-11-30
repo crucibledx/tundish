@@ -8,7 +8,7 @@ answer Nazar in the Slack thread, and the droid forwards the message to the work
 
 State lives under ~/.workstream/fast-lane/ (FAST_LANE_STATE_DIR overrides it):
   cursor      last acked inbox id; polling resumes after it, so a restart never re-reads old entries
-  STOP        touch this file to idle the runner (the LaunchAgent keeps it alive; it just skips)
+  STOP        touch this file to idle the runner (the LaunchDaemon keeps it alive; it just skips)
   active/     one directory per running droid exec, at most two (the semaphore)
   handled/    one marker per processed envelope (<channel>-<ts>): the run's pid while it is live,
               "done" afterwards; a redelivery of a done or live envelope is acked, never re-run
@@ -267,19 +267,14 @@ def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
     escape or quote characters) or an unquoted plain token. Anything else — comments, operators,
     concatenated quoting — is skipped with a line-number warning rather than injected literally, so
     it can never overwrite a good inherited value. File values override the inherited environment,
-    exactly like the shell source in ~/.local/bin/droid-daemon."""
+    exactly like the shell source in ~/.local/bin/droid-daemon. A missing or unreadable file raises
+    OSError before the spawn: with credentials only in that file the child would start
+    unauthenticated, fail, and the acked message would be lost; raising keeps the inbox entry for
+    the next poll. An empty path disables the injection (tests)."""
     if not path:
         return {}
-    try:
-        text = Path(path).read_text()
-    except FileNotFoundError:
-        log(f'warning: {path} not found; droid exec inherits the runner environment')
-        return {}
-    except OSError as exc:
-        log(f'warning: cannot read {path}: {exc}; droid exec inherits the runner environment')
-        return {}
     env: dict[str, str] = {}
-    for lineno, line in enumerate(text.splitlines(), 1):
+    for lineno, line in enumerate(Path(path).read_text().splitlines(), 1):
         if not line.strip() or line.lstrip().startswith('#'):
             continue
         match = ASSIGNMENT.fullmatch(line)
