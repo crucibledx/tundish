@@ -56,7 +56,8 @@ describe('GET /ledger', () => {
     // A record carrying forbidden fields: the response must strip them.
     const noisy = record(tsAt(-45 * 60 * 1000), {text: 'fake message text', user_name: 'fake user name'})
     await seed(kv, [sameSecondB, old, noWs, reply, sameSecondA, noisy])
-    const since = new Date(Date.now() - 2 * HOUR_MS).toISOString()
+    // Older than the noWs record, so only the missing ws excludes it; old falls outside the window.
+    const since = new Date(Date.now() - 150 * 60 * 1000).toISOString()
 
     const response = await ledger(fakeEnv({}, {BRIDGE_KV: kv}), since)
     expect(response.status).toBe(200)
@@ -96,6 +97,19 @@ describe('GET /ledger', () => {
     expect(body.entries.map((e) => e.id)).toEqual([included.metadata.id])
   })
 
+  test('a sub-millisecond since still excludes a record at the same second', async () => {
+    const {kv} = fakeKv()
+    const excluded = record(tsAt(-HOUR_MS))
+    const included = record(tsAt(-HOUR_MS + 1000))
+    await seed(kv, [excluded, included])
+    // One microsecond past the excluded record's second: Date would truncate it to the same millisecond.
+    const since = `${isoAt(excluded.metadata.ts as string).slice(0, 19)}.000001Z`
+    const response = await ledger(fakeEnv({}, {BRIDGE_KV: kv}), since)
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {entries: Line[]}
+    expect(body.entries.map((e) => e.id)).toEqual([included.metadata.id])
+  })
+
   test('one list call within a day, pagination is followed', async () => {
     // Fixed clock, so the day boundary never moves under the test.
     const dayTs = (iso: string) => String(Date.parse(iso) / 1000) + '.000100'
@@ -124,6 +138,9 @@ describe('GET /ledger', () => {
     expect((await ledger(env, since, '')).status).toBe(401)
     expect((await ledger(env, since, `Bearer ${TOKEN}x`)).status).toBe(401)
     expect((await ledger(env, since, TOKEN)).status).toBe(401)
+    // Same length as the token, so the comparison, not the length check, rejects them.
+    expect((await ledger(env, since, `Bearer x${TOKEN.slice(1)}`)).status).toBe(401)
+    expect((await ledger(env, since, `Bearer ${TOKEN.slice(0, -1)}x`)).status).toBe(401)
   })
 
   const badSince: [string, string][] = [
@@ -175,22 +192,38 @@ describe('GET /ledger', () => {
 describe('parseSince', () => {
   const now = new Date('2026-11-30T12:00:00Z')
   test('accepts exactly 7 days, rejects one millisecond beyond', () => {
-    expect(parseSince('2026-11-23T12:00:00Z', now)).toEqual({ok: true, since: new Date('2026-11-23T12:00:00Z')})
+    const result = parseSince('2026-11-23T12:00:00Z', now)
+    expect(result.ok).toBe(true)
     expect(parseSince('2026-11-23T11:59:59.999Z', now)).toEqual({ok: false})
+  })
+  test('sub-millisecond fractions round the filter up and still count as future', () => {
+    const exact = parseSince('2026-11-30T11:00:00.000001Z', now)
+    expect(exact.ok).toBe(true)
+    if (exact.ok) expect(exact.filterMs).toBe(new Date('2026-11-30T11:00:00.001Z').getTime())
+    const whole = parseSince('2026-11-30T11:00:00.000Z', now)
+    expect(whole.ok).toBe(true)
+    if (whole.ok) expect(whole.filterMs).toBe(new Date('2026-11-30T11:00:00Z').getTime())
+    // Within the current millisecond after truncation, but exactly after now.
+    expect(parseSince('2026-11-30T12:00:00.000001Z', now)).toEqual({ok: false})
   })
 })
 
 describe('stored at validation', () => {
+  // Each bad at is built from a record inside the requested window, so without validation the time filter would
+  // still return it; the valid control proves only the bad record is skipped.
   test.each([
-    ['malformed', 'fake-at-value'],
-    ['fractional', '2026-11-25T10:00:00.123Z'],
-    ['offset', '2026-11-25T10:00:00+01:00'],
-  ])('skips a record with a %s at', async (_name, at) => {
+    ['malformed', (_base: string) => 'fake-at-value'],
+    ['fractional', (base: string) => base.slice(0, 19) + '.123Z'],
+    ['offset', (base: string) => base.slice(0, 19) + '+00:01'],
+  ])('skips a record with a %s at', async (_name, corrupt) => {
     const {kv} = fakeKv()
-    await seed(kv, [record(tsAt(-HOUR_MS), {at})])
+    const bad = record(tsAt(-HOUR_MS))
+    const control = record(tsAt(-30 * 60 * 1000))
+    await seed(kv, [{...bad, metadata: {...bad.metadata, at: corrupt(bad.metadata.at as string)}}, control])
     const response = await ledger(fakeEnv({}, {BRIDGE_KV: kv}), new Date(Date.now() - 2 * HOUR_MS).toISOString())
     expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({entries: []})
+    const body = (await response.json()) as {entries: Line[]}
+    expect(body.entries.map((e) => e.id)).toEqual([control.metadata.id])
   })
 })
 

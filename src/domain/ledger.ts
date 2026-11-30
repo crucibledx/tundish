@@ -8,17 +8,33 @@ export const LEDGER_SINCE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
 const sinceSchema = z.iso.datetime()
 
-export type SinceResult = {ok: true; since: Date} | {ok: false}
+export type SinceResult = {ok: true; since: Date; filterMs: number} | {ok: false}
 
-/** `since` must be ISO 8601 UTC (fractional seconds accepted), not in the future, at most 7 days old. */
+const FRACTION = /\.(\d+)Z$/
+
+/** `Date` truncates to milliseconds; this is whether the accepted fraction carries sub-millisecond digits. */
+function hasSubMillisecond(raw: string): boolean {
+  const fraction = FRACTION.exec(raw)?.[1] ?? ''
+  return fraction
+    .slice(3)
+    .split('')
+    .some((digit) => digit !== '0')
+}
+
+/**
+ * `since` must be ISO 8601 UTC (fractional seconds accepted at any precision), not in the future, at most 7 days
+ * old. `filterMs` is the exact cutoff for record comparisons: the millisecond-truncated time, rounded up when
+ * sub-millisecond digits remain, so a record at the same second as a fractional `since` is correctly excluded.
+ */
 export function parseSince(raw: string | null, now: Date): SinceResult {
   if (raw === null) return {ok: false}
   const parsed = sinceSchema.safeParse(raw)
   if (!parsed.success) return {ok: false}
-  const since = new Date(parsed.data)
-  if (since.getTime() > now.getTime()) return {ok: false}
-  if (now.getTime() - since.getTime() > LEDGER_SINCE_MAX_AGE_MS) return {ok: false}
-  return {ok: true, since}
+  const truncated = new Date(parsed.data).getTime()
+  const filterMs = truncated + (hasSubMillisecond(raw) ? 1 : 0)
+  if (filterMs > now.getTime()) return {ok: false}
+  if (now.getTime() - truncated > LEDGER_SINCE_MAX_AGE_MS) return {ok: false}
+  return {ok: true, since: new Date(truncated), filterMs}
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -71,12 +87,12 @@ export type LedgerEntry = {
  * The lines with `at >= since`, sorted by `at` then `id`; records without `ws` are skipped. `at` compares by time,
  * not lexically: its string has no fraction, so a fractional `since` still excludes that second's earlier records.
  */
-export function ledgerEntries(records: {key: string; metadata: unknown}[], since: Date): LedgerEntry[] {
+export function ledgerEntries(records: {key: string; metadata: unknown}[], filterMs: number): LedgerEntry[] {
   const entries: LedgerEntry[] = []
   for (const record of records) {
     const parsed = storedLine.safeParse(record.metadata)
     if (!parsed.success || parsed.data.ws === undefined) continue
-    if (new Date(parsed.data.at).getTime() < since.getTime()) continue
+    if (new Date(parsed.data.at).getTime() < filterMs) continue
     entries.push(parsed.data as LedgerEntry)
   }
   return entries.sort((a, b) => (a.at === b.at ? compare(a.id, b.id) : compare(a.at, b.at)))

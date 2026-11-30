@@ -39,5 +39,5 @@ export async function readLedger(
   } catch {
     return {status: 500, body: {ok: false, error: 'list_failed'}}
   }
-  return {status: 200, body: {entries: ledgerEntries(records, since.since)}}
+  return {status: 200, body: {entries: ledgerEntries(records, since.filterMs)}}
 }
