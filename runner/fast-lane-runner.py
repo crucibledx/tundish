@@ -257,8 +257,8 @@ def droid_command(prompt: str, timeout_cmd: Optional[str] = TIMEOUT_CMD) -> list
 def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
     """The env the daemon's wrapper exports (set -a; . ~/.config/droid/daemon.env): static KEY=VALUE
     lines, optional 'export ' prefix and one level of quotes; anything else is skipped. Values are
-    static only: single-quoted text is literal, and anything the shell would expand or escape
-    (dollar, backtick, backslash) is skipped rather than injected literally. File values override
+    static only: quotes are stripped, and any value containing a dollar, backtick or backslash is
+    skipped rather than injected literally, even when single-quoted. File values override
     the inherited environment, exactly like the shell source in ~/.local/bin/droid-daemon."""
     if not path:
         return {}
@@ -282,14 +282,12 @@ def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
         if not sep or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
             continue
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] == "'":
-            env[key] = value[1:-1]  # single quotes are literal in shell, so expansion is impossible
-            continue
-        if len(value) >= 2 and value[0] == value[-1] and value[0] == '"':
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
             value = value[1:-1]
         if '$' in value or '`' in value or '\\' in value:
-            # The shell would expand or escape this. Skip it rather than inject literal text that
-            # could overwrite a good inherited value; never log the value itself.
+            # Anything the shell would expand or escape is not a static value — even single-quoted,
+            # where the literal text would still look like shell syntax. Skip it rather than inject
+            # text that could overwrite a good inherited value; never log the value itself.
             log(f'warning: skipping non-static assignment for {key} in the daemon env')
             continue
         env[key] = value

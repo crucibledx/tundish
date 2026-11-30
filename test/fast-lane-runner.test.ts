@@ -721,7 +721,11 @@ describe('fast-lane runner', () => {
     const daemonEnv = join(dir, 'daemon.env')
     writeFileSync(
       daemonEnv,
-      ['FAST_LANE_TEST_AUTH=$(touch /tmp/fast-lane-pwned)', "FAST_LANE_TEST_QUOTED='$FACTORY_API_KEY'"].join('\n'),
+      [
+        'FAST_LANE_TEST_AUTH=$(touch /tmp/fast-lane-pwned)',
+        "FAST_LANE_TEST_QUOTED='$FACTORY_API_KEY'",
+        'FAST_LANE_TEST_QUOTED=plain-static',
+      ].join('\n'),
     )
     env.FAST_LANE_DAEMON_ENV = daemonEnv
     env.FAST_LANE_TEST_AUTH = 'inherited-wins'
@@ -729,7 +733,8 @@ describe('fast-lane runner', () => {
 
     const childEnv = JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8'))
     expect(childEnv.auth).toBe('inherited-wins')
-    expect(childEnv.quoted).toBe('$FACTORY_API_KEY')
+    // Quoting does not rescue expansion syntax, and a skipped line does not abort parsing.
+    expect(childEnv.quoted).toBe('plain-static')
     expect(existsSync('/tmp/fast-lane-pwned')).toBe(false)
   })
 })
