@@ -2,6 +2,7 @@ import {type BridgeConfig, validateConfig} from '@domain/config'
 import type {HumanMessage} from '@domain/slack-event'
 import type {DeliveryDeps} from '@application/deliver'
 import type {RelayGateClient} from '@infrastructure/gate-client'
+import type {InboxEntry, InboxStore} from '@infrastructure/inbox-store'
 import type {Decision} from '@infrastructure/logging'
 import {kvPendingStore} from '@infrastructure/pending-store'
 import {clearUserNameCache, webApiClient} from '@infrastructure/slack-client'
@@ -34,6 +35,8 @@ export type FakeDelivery = {
   deps: DeliveryDeps
   kv: ReturnType<typeof fakeKv>
   gate: ReturnType<typeof fakeGate>
+  /** The inbox entries the delivery wrote, in insertion order. */
+  inbox: InboxEntry[]
   network: ReturnType<typeof stubFetch>
   sleeps: number[]
   logs: Decision[]
@@ -70,10 +73,23 @@ export function fakeDelivery(
     reserve: (ws, nowMs) => stub(ws).reserve(nowMs),
     claimAlert: (ws) => stub(ws).claimAlert(),
   }
+  const inboxEntries: InboxEntry[] = []
+  const inbox: InboxStore = {
+    put: async (id, envelope) => {
+      inboxEntries.push({id, envelope})
+    },
+    latest: async () => inboxEntries.at(-1)?.id ?? null,
+    list: async (since) => inboxEntries.filter((entry) => since === undefined || entry.id > since),
+    delete: async (id) => {
+      const index = inboxEntries.findIndex((entry) => entry.id === id)
+      if (index >= 0) inboxEntries.splice(index, 1)
+    },
+  }
   const deps: DeliveryDeps = {
     config: fakeConfig(),
     kv: kv.kv,
     gate: client,
+    inbox,
     pending: kvPendingStore(kv.kv),
     slack: webApiClient('xoxb-fake', globalThis.fetch),
     fetch: globalThis.fetch,
@@ -89,6 +105,7 @@ export function fakeDelivery(
     deps,
     kv,
     gate,
+    inbox: inboxEntries,
     network,
     sleeps,
     logs,

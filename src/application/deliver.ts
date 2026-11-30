@@ -5,6 +5,7 @@ import type {RouteDecision} from '@domain/route'
 import type {HumanMessage} from '@domain/slack-event'
 import type {Workstream} from '@domain/workstreams'
 import type {RelayGateClient} from '@infrastructure/gate-client'
+import {inboxId, type InboxStore} from '@infrastructure/inbox-store'
 import {type Decision, OUTCOMES} from '@infrastructure/logging'
 import type {PendingStore} from '@infrastructure/pending-store'
 import {postRelay} from '@infrastructure/relay-client'
@@ -39,6 +40,7 @@ export type DeliveryDeps = {
   /** The alert throttle keys live next to the records. */
   kv: KVNamespace
   gate: RelayGateClient
+  inbox: InboxStore
   pending: PendingStore
   slack: SlackClient
   fetch: typeof fetch
@@ -262,5 +264,11 @@ export async function deliver(
   }
   const userName = await deps.slack.userName(message.user, () => deps.log({...fields, outcome: OUTCOMES.FAILED}))
   const envelope = relayEnvelope(message, {ws: decision.ws, kind: decision.kind}, userName)
+  // The fast-lane inbox taps every routed envelope; a failed write is logged, never delivered late or twice.
+  try {
+    await deps.inbox.put(inboxId(deps.now(), envelope.channel, envelope.ts), envelope)
+  } catch {
+    deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
+  }
   return deliverEnvelope(deps, envelope, decision.via, decision.unconnected, timing, eventId, deadlineAt)
 }
