@@ -212,7 +212,27 @@ describe('POST /slack/events', () => {
     test('a failing write is logged as kv_limit and the request still returns 200', async () => {
       const kv = fakeKv({put: true})
       expect((await send(messagePayload(), kv)).status).toBe(200)
-      expect(kv.calls.put).toHaveLength(1)
+      // Both writes are attempted: the record and, for a top-level message, its independent thread claim.
+      expect(kv.calls.put).toHaveLength(2)
+      expect(logged()).toEqual([
+        {...FIELDS, outcome: 'kv_limit'},
+        {...FIELDS, outcome: 'kv_limit'},
+      ])
+    })
+
+    test('a failing record write still claims the thread of a top-level message (AC-24)', async () => {
+      const kv = fakeKv()
+      const failingRecordWrites = {
+        ...kv.kv,
+        put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+          if (key.startsWith('msg:')) throw new Error('fake KV put failure')
+          return kv.kv.put(key, value, options)
+        },
+      } as KVNamespace
+      expect((await send(messagePayload(), {...kv, kv: failingRecordWrites})).status).toBe(200)
+      expect(kv.calls.put).toEqual([
+        {key: `thread:C000TEST:${TS}`, value: 'root', options: {expirationTtl: 30 * 24 * 60 * 60}},
+      ])
       expect(logged()).toEqual([{...FIELDS, outcome: 'kv_limit'}])
     })
 
