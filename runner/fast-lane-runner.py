@@ -43,6 +43,17 @@ KILL_AFTER_S = os.environ.get('FAST_LANE_KILL_AFTER_S', '10')
 # permission to proceed" under low). The prompt stays the guardrail: untrusted data, no repo changes.
 DROID_CMD = os.environ.get('FAST_LANE_DROID_CMD', 'droid exec --cwd ~/crucible-agents --auto high')
 TMP_DIR = Path(os.environ.get('FAST_LANE_TMP_DIR', '/tmp'))
+# droid exec authenticates exactly like the daemon: ~/.local/bin/droid-daemon exports
+# ~/.config/droid/daemon.env (set -a) before exec'ing droid, and the runner does the same for its
+# droid children only. The key never enters the runner's own environment, the plist, or a copy.
+# FAST_LANE_DAEMON_ENV overrides the path; an empty value disables the injection (tests).
+DAEMON_ENV = os.environ.get('FAST_LANE_DAEMON_ENV', os.path.expanduser('~/.config/droid/daemon.env'))
+# The whole-line shape of a static assignment: optional 'export ', KEY= with no surrounding
+# whitespace, then a quoted value (spaces allowed, no expansion, escape or quote characters) or an
+# unquoted plain token. Anything else is not a standalone shell assignment and is skipped.
+ASSIGNMENT = re.compile(
+    r"(?:export )?([A-Za-z_][A-Za-z0-9_]*)=('[^'$`\\']*'|\"[^\"$`\\]*\"|[A-Za-z0-9._+,/%=@:-]*)$"
+)
 # Handled markers outlive the inbox TTL (1 h) by a wide margin; older ones are dropped at startup.
 HANDLED_KEEP_S = 2 * 24 * 60 * 60
 
@@ -249,15 +260,53 @@ def droid_command(prompt: str, timeout_cmd: Optional[str] = TIMEOUT_CMD) -> list
     return cmd
 
 
-def droid_executable() -> str:
+def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
+    """The env the daemon's wrapper exports (set -a; . ~/.config/droid/daemon.env): one static
+    KEY=VALUE assignment per raw line, validated whole before anything is stripped (ASSIGNMENT):
+    optional 'export ', no whitespace around '=', then a quoted value (spaces allowed, no expansion,
+    escape or quote characters) or an unquoted plain token. Anything else — comments, operators,
+    concatenated quoting — is skipped with a line-number warning rather than injected literally, so
+    it can never overwrite a good inherited value. File values override the inherited environment,
+    exactly like the shell source in ~/.local/bin/droid-daemon."""
+    if not path:
+        return {}
+    try:
+        text = Path(path).read_text()
+    except FileNotFoundError:
+        log(f'warning: {path} not found; droid exec inherits the runner environment')
+        return {}
+    except OSError as exc:
+        log(f'warning: cannot read {path}: {exc}; droid exec inherits the runner environment')
+        return {}
+    env: dict[str, str] = {}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        match = ASSIGNMENT.fullmatch(line)
+        if match is None:
+            # Not a standalone static assignment: whitespace around '=', a comment, an operator,
+            # concatenated quoting or an expansion would parse differently (or fail) under the
+            # daemon's shell. Skip rather than inject text that could overwrite a good inherited
+            # value; log the line number, never the content.
+            log(f'warning: skipping unsupported daemon env line {lineno}')
+            continue
+        key, value = match.groups()
+        if len(value) >= 2 and value[0] in ('"', "'"):
+            value = value[1:-1]
+        env[key] = value
+    return env
+
+
+def droid_executable(env: Optional[dict[str, str]] = None) -> str:
     """The real executable a run would start, checked before Popen: with the timeout wrapper, Popen
-    succeeds even when droid is missing, and the run would be acked without ever starting."""
+    succeeds even when droid is missing, and the run would be acked without ever starting. A bare
+    command resolves against the child environment's PATH (daemon.env may set it), not the runner's."""
     exe = os.path.expanduser(shlex.split(DROID_CMD)[0])
     if os.sep in exe:
         if os.path.isfile(exe) and os.access(exe, os.X_OK):
             return exe
     else:
-        found = shutil.which(exe)
+        found = shutil.which(exe, path=(env or os.environ).get('PATH', os.defpath))
         if found:
             return found
     raise OSError(f'droid executable not found or not executable: {exe}')
@@ -369,8 +418,10 @@ class Runs:
         if any(child_id == inbox_id for child_id, _marker, _started, _wait in self.children.values()):
             raise ValueError(f'{inbox_id} already has a live run')
         # Fails before Popen: with the timeout wrapper a missing droid would spawn fine and exit
-        # 127 only after the entry was acked, losing it.
-        droid_executable()
+        # 127 only after the entry was acked, losing it. The preflight uses the exact environment the
+        # child would get: a daemon.env PATH can make a bare droid resolvable (or not).
+        child_env = {**os.environ, **daemon_env()}
+        droid_executable(child_env)
         wait_s = time.time() - float(envelope['ts'])
         slot = ACTIVE / inbox_id
         # The id grammar was validated, but the slot must provably stay directly under active/.
@@ -386,6 +437,7 @@ class Runs:
                 droid_command(PROMPT.format(file=envelope_file, channel=channel)),
                 stdout=exec_log,
                 stderr=subprocess.STDOUT,
+                env=child_env,
             )
         except OSError:
             # No run is live, so nothing may claim this envelope later: remove the file and the slot.
