@@ -1,10 +1,20 @@
-import type {ConfigResult} from '@domain/config'
-import {messageRecord} from '@domain/message-record'
-import {filterMessage, IGNORE_REASONS, type MessagePayload, parseSlackPayload} from '@domain/slack-event'
+import type {BridgeConfig, ConfigResult} from '@domain/config'
+import {messageRecord, recordKey} from '@domain/message-record'
+import {channelRoute, route} from '@domain/route'
+import {
+  filterMessage,
+  type HumanMessage,
+  IGNORE_REASONS,
+  MESSAGE_KINDS,
+  messageKind,
+  type MessagePayload,
+  parseSlackPayload,
+} from '@domain/slack-event'
 import type {Workstream} from '@domain/workstreams'
 import {type Decision, OUTCOMES} from '@infrastructure/logging'
 import type {MessageStore} from '@infrastructure/message-store'
 import {type SignedRequest, verifySlackSignature} from '@infrastructure/slack-signature'
+import type {ThreadMap} from '@infrastructure/thread-map'
 
 export type SlackEventResponse =
   {status: 200; body: {ok: true} | {challenge: string}} | {status: 401; body: {ok: false; error: 'invalid_signature'}}
@@ -12,6 +22,7 @@ export type SlackEventResponse =
 export type SlackEventDeps = {
   config: ConfigResult
   store: MessageStore
+  threads: ThreadMap
   log: (decision: Decision) => void
 }
 
@@ -20,6 +31,8 @@ const OK = {status: 200, body: {ok: true}} as const
 const UNAUTHORIZED = {status: 401, body: {ok: false, error: 'invalid_signature'}} as const
 
 const decoder = new TextDecoder()
+
+type LogFields = Pick<Decision, 'event_id' | 'channel' | 'ts'>
 
 export async function handleSlackEvent(request: SignedRequest, deps: SlackEventDeps): Promise<SlackEventResponse> {
   const {config, log} = deps
@@ -40,29 +53,54 @@ export async function handleSlackEvent(request: SignedRequest, deps: SlackEventD
     log({outcome: `ignored:${IGNORE_REASONS.EVENT}`, event_id: payload.eventId})
     return OK
   }
-  await recordMessage(payload, config.config.channelMap, deps)
+  await recordMessage(payload, config.config, deps)
   return OK
 }
 
+/** The thread root a reply's claim lives under. Slack always sets thread_ts on a broadcast, but `ts` is the fallback. */
+function threadRoot(message: HumanMessage): string {
+  return message.thread_ts ?? message.ts
+}
+
 /**
- * Writes the message record unless the filter drops the message or the record exists. KV failures are logged and
- * never fail the request: a failed read records anyway, a failed write loses only dedupe and the ledger line.
+ * A reply's claim, told apart from a failed read: an unclaimed thread still routes (a directive included), a failed
+ * read routes by channel (AC-24, design step 7); the loss is logged, not thrown.
+ */
+async function threadOwner(
+  message: HumanMessage,
+  {threads, log}: Pick<SlackEventDeps, 'threads' | 'log'>,
+  fields: LogFields,
+): Promise<{claimed: Workstream | undefined; failed: boolean}> {
+  if (messageKind(message) !== MESSAGE_KINDS.REPLY) return {claimed: undefined, failed: false}
+  try {
+    return {claimed: await threads.get(message.channel, threadRoot(message)), failed: false}
+  } catch {
+    log({...fields, outcome: OUTCOMES.KV_LIMIT})
+    return {claimed: undefined, failed: true}
+  }
+}
+
+/**
+ * Routes the message and writes its record unless the filter drops it or the record exists. A top-level message also
+ * claims its own thread for the routed workstream, in the request path, so a later claim wins (AC-24); a reply never
+ * touches the claim, so its TTL runs out on its own. KV failures are logged and never fail the request.
  */
 async function recordMessage(
   payload: MessagePayload,
-  channelMap: Record<string, Workstream>,
-  {store, log}: SlackEventDeps,
+  config: BridgeConfig,
+  {store, threads, log}: SlackEventDeps,
 ): Promise<void> {
-  const fields = {event_id: payload.eventId, channel: payload.message.channel, ts: payload.message.ts}
-  const filtered = filterMessage(payload, channelMap)
+  const fields: LogFields = {event_id: payload.eventId, channel: payload.message.channel, ts: payload.message.ts}
+  const filtered = filterMessage(payload, config.channelMap)
   if (!filtered.ok) {
     log({...fields, outcome: `ignored:${filtered.reason}`})
     return
   }
+  const message = filtered.message
 
-  const record = messageRecord(filtered.message)
+  const key = recordKey(message)
   try {
-    if (await store.has(record.key)) {
+    if (await store.has(key)) {
       log({...fields, outcome: `ignored:${IGNORE_REASONS.DUPLICATE}`})
       return
     }
@@ -70,11 +108,26 @@ async function recordMessage(
     log({...fields, outcome: OUTCOMES.KV_LIMIT})
   }
 
+  const connected = new Set(Object.keys(config.relayUrls) as Workstream[])
+  const lookup = await threadOwner(message, {threads, log}, fields)
+  const decision = lookup.failed
+    ? channelRoute(message, config.channelMap)
+    : route(message, config.channelMap, lookup.claimed, connected, payload.botUserId)
+
+  // A failed record write loses only dedupe and the ledger line; the thread claim below is an independent key.
+  let recorded = false
   try {
-    await store.put(record)
+    await store.put(messageRecord(message, {ws: decision.ws, via: decision.via}))
+    recorded = true
   } catch {
     log({...fields, outcome: OUTCOMES.KV_LIMIT})
-    return
   }
-  log({...fields, outcome: OUTCOMES.RECORDED})
+  if (decision.kind === MESSAGE_KINDS.TOP) {
+    try {
+      await threads.put(message.channel, message.ts, decision.ws)
+    } catch {
+      log({...fields, outcome: OUTCOMES.KV_LIMIT})
+    }
+  }
+  if (recorded) log({...fields, outcome: OUTCOMES.RECORDED, ws: decision.ws, via: decision.via})
 }

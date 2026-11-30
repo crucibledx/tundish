@@ -41,7 +41,8 @@ async function expectRejected(req: Request) {
 async function expectAccepted(req: Request) {
   const kv = fakeKv()
   expect((await postEvent(req, fakeEnv({}, {BRIDGE_KV: kv.kv}))).status).toBe(200)
-  expect(kv.calls.put).toHaveLength(1)
+  // The record, plus the thread claim a top-level message writes (AC-24).
+  expect(kv.calls.put).toHaveLength(2)
 }
 
 describe('POST /slack/events signature (AC-11)', () => {
