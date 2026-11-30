@@ -10,8 +10,14 @@
   // No id: wrangler provisions the namespace on the first deploy and keeps it linked.
   "kv_namespaces": [{"binding": "BRIDGE_KV"}],
   "durable_objects": {
-    "bindings": [{"name": "RELAY_GATE", "class_name": "RelayGate"}],
+    "bindings": [
+      {"name": "RELAY_GATE", "class_name": "RelayGate"},
+      {"name": "INBOX_QUEUE", "class_name": "InboxQueue"},
+    ],
   },
-  "migrations": [{"tag": "v1", "new_sqlite_classes": ["RelayGate"]}],
+  "migrations": [
+    {"tag": "v1", "new_sqlite_classes": ["RelayGate"]},
+    {"tag": "v2", "new_sqlite_classes": ["InboxQueue"]},
+  ],
   "triggers": {"crons": ["*/10 * * * *"]},
 }

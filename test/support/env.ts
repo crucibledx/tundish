@@ -2,6 +2,7 @@ import type {SecretName} from '@domain/config'
 import type {Env} from '@infrastructure/env'
 
 import {fakeGate} from './gate'
+import {fakeInboxQueue} from './inbox'
 
 export const FAKE_SECRETS: Record<SecretName, string> = {
   SLACK_SIGNING_SECRET: 'fake-signing-secret',
@@ -14,13 +15,14 @@ export const FAKE_SECRETS: Record<SecretName, string> = {
 
 export function fakeEnv(
   overrides: Partial<Record<SecretName, string | undefined>> = {},
-  bindings: Partial<Pick<Env, 'BRIDGE_KV' | 'RELAY_GATE'>> = {},
+  bindings: Partial<Pick<Env, 'BRIDGE_KV' | 'RELAY_GATE' | 'INBOX_QUEUE'>> = {},
 ): Env {
   return {
     ...FAKE_SECRETS,
     ...overrides,
     BRIDGE_KV: bindings.BRIDGE_KV ?? ({} as KVNamespace),
     RELAY_GATE: bindings.RELAY_GATE ?? fakeGate().namespace,
+    INBOX_QUEUE: bindings.INBOX_QUEUE ?? fakeInboxQueue().namespace,
   }
 }
 

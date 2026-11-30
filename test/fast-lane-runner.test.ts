@@ -1,0 +1,591 @@
+import {execSync} from 'node:child_process'
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {homedir, tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {afterEach, describe, expect, test} from 'bun:test'
+
+/**
+ * The fast-lane runner is a Python script; these tests run it for real (--once) against a stub
+ * /inbox server and a fake droid command, asserting the polling contract end to end.
+ */
+
+const RUNNER = join(import.meta.dir, '..', 'runner', 'fast-lane-runner.py')
+// Fake stand-ins for Nazar's user id and the #crucible-work channel id (000TEST shape: the secret scan
+// keeps real ids out of tracked files, and only 000TEST-shaped fakes are allowed).
+const NAZAR = 'U000TESTNAZAR'
+const CHANNEL = 'C000TESTFASTLANE'
+const TOKEN = 'fast-lane-test-token'
+
+const envelope = (user: string, ts: string) => ({
+  source: 'crucible-bridge',
+  kind: 'top',
+  ws: 'root',
+  channel: CHANNEL,
+  ts,
+  thread_ts: ts,
+  user,
+  user_name: 'someone',
+  text: 'hello',
+})
+const inboxId = (ms: number, ts: string) => `${ms}:${CHANNEL}:${ts}`
+const entry = (ms: number, user: string) => {
+  const ts = `${String(ms).slice(0, 10)}.000100`
+  return {id: inboxId(ms, ts), envelope: envelope(user, ts)}
+}
+
+/** The run.json a live run leaves in its slot; the stamp ties the pid to this boot's process. */
+const runFile = (pid: number, waitS: number, stamp?: string) =>
+  JSON.stringify({
+    pid,
+    stamp: stamp ?? execSync(`ps -o lstart= -p ${pid}`).toString().trim(),
+    started_at: Date.now() / 1000 - 3,
+    wait_s: waitS,
+  })
+
+// The fake droid counts concurrent runs under a lock, so the two-slot semaphore is observable.
+const FAKE_DROID = `
+import fcntl, json, os, re, sys, time
+state = os.environ['FAKE_DROID_STATE']
+lock = open(os.path.join(state, 'lock'), 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+data = {'cur': 0, 'max': 0, 'runs': 0}
+if os.path.exists(os.path.join(state, 'counter.json')):
+    data = json.load(open(os.path.join(state, 'counter.json')))
+data['cur'] += 1
+data['max'] = max(data['max'], data['cur'])
+data['runs'] += 1
+json.dump(data, open(os.path.join(state, 'counter.json'), 'w'))
+fcntl.flock(lock, fcntl.LOCK_UN)
+path = re.search(r'\\S*fastlane-\\S+\\.json', sys.argv[-1]).group(0)
+with open(os.path.join(state, 'envelopes.jsonl'), 'a') as fh:
+    fh.write(open(path).read().strip() + '\\n')
+time.sleep(float(os.environ.get('FAKE_DROID_SLEEP', '0.3')))
+fcntl.flock(lock, fcntl.LOCK_EX)
+data = json.load(open(os.path.join(state, 'counter.json')))
+data['cur'] -= 1
+json.dump(data, open(os.path.join(state, 'counter.json'), 'w'))
+fcntl.flock(lock, fcntl.LOCK_UN)
+`
+
+type Request = {method: string; path: string; auth: string | null; body: string}
+
+describe('fast-lane runner', () => {
+  let dir: string
+  let server: ReturnType<typeof Bun.serve>
+  let requests: Request[]
+  let acksToFail: number
+
+  const setup = (entries: unknown[] | string, env: Record<string, string> = {}) => {
+    dir = mkdtempSync(join(tmpdir(), 'fast-lane-test-'))
+    requests = []
+    acksToFail = 0
+    server = Bun.serve({
+      port: 0,
+      fetch: async (req) => {
+        const url = new URL(req.url)
+        requests.push({
+          method: req.method,
+          path: url.pathname + url.search,
+          auth: req.headers.get('authorization'),
+          body: req.method === 'POST' ? await req.text() : '',
+        })
+        if (url.pathname === '/inbox' && req.method === 'GET') {
+          // A string is served verbatim: malformed-payload tests need invalid top-level JSON shapes.
+          return typeof entries === 'string' ? new Response(entries) : Response.json({ok: true, entries})
+        }
+        if (url.pathname === '/inbox/ack' && req.method === 'POST') {
+          if (acksToFail > 0) {
+            acksToFail -= 1
+            return new Response('{}', {status: 500})
+          }
+          return Response.json({ok: true})
+        }
+        return new Response('not found', {status: 404})
+      },
+    })
+    const state = join(dir, 'state')
+    const droidState = join(dir, 'droid')
+    mkdirSync(state, {recursive: true})
+    mkdirSync(droidState, {recursive: true})
+    writeFileSync(
+      join(dir, 'bridge.json'),
+      JSON.stringify({url: `http://127.0.0.1:${server.port}`, token: TOKEN, channel: CHANNEL, nazar: NAZAR}),
+    )
+    const fakeDroid = join(dir, 'fake-droid.py')
+    writeFileSync(fakeDroid, FAKE_DROID)
+    return {
+      state,
+      droidState,
+      failAcks: (n: number) => {
+        acksToFail = n
+      },
+      env: {
+        ...process.env,
+        FAST_LANE_STATE_DIR: state,
+        FAST_LANE_BRIDGE_JSON: join(dir, 'bridge.json'),
+        FAST_LANE_TMP_DIR: join(dir, 'tmp'),
+        FAST_LANE_DROID_CMD: `/usr/bin/python3 ${fakeDroid}`,
+        FAST_LANE_TIMEOUT_CMD: '',
+        FAKE_DROID_STATE: droidState,
+        ...env,
+      } as Record<string, string>,
+    }
+  }
+
+  const runOnceRaw = async (env: Record<string, string>) => {
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    // Async spawn: a synchronous spawn would block the event loop and starve the stub server.
+    const proc = Bun.spawn(['/usr/bin/python3', RUNNER, '--once'], {env, stdout: 'pipe', stderr: 'pipe'})
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    return {stdout, stderr, exitCode}
+  }
+
+  const runOnce = async (env: Record<string, string>) => {
+    const {stdout, stderr, exitCode} = await runOnceRaw(env)
+    expect(stderr).toBe('')
+    expect(exitCode).toBe(0)
+    return stdout
+  }
+
+  afterEach(() => {
+    server.stop(true)
+    rmSync(dir, {recursive: true, force: true})
+  })
+
+  test('polls with the bearer token, runs Nazar entries, acks everything, advances the cursor', async () => {
+    const entries = [entry(1764092400000, 'U000TESTSOMEONE'), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
+    const {env, state, droidState} = setup(entries)
+    await runOnce(env)
+
+    const get = requests.find((r) => r.method === 'GET')
+    expect(get?.path).toBe('/inbox')
+    expect(get?.auth).toBe(`Bearer ${TOKEN}`)
+    const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body).id)
+    expect(acks).toEqual(entries.map((e) => e.id))
+    expect(requests.filter((r) => r.method === 'POST').every((r) => r.auth === `Bearer ${TOKEN}`)).toBe(true)
+
+    // Only the two Nazar entries became runs; the other was acked without a droid exec.
+    const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
+    expect(counter.runs).toBe(2)
+    const envelopes = readFileSync(join(droidState, 'envelopes.jsonl'), 'utf8').trim().split('\n')
+    expect(envelopes.map((line) => JSON.parse(line).user)).toEqual([NAZAR, NAZAR])
+
+    // The cursor sits on the last entry, so the next poll asks only for what is newer.
+    expect(readFileSync(join(state, 'cursor'), 'utf8').trim()).toBe(entries[2]?.id ?? '')
+    const runs = readFileSync(join(state, 'runs.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(runs.map((run) => run.outcome)).toEqual(['done', 'done'])
+    expect(runs.every((run) => run.wait_s >= 0 && run.duration_s > 0)).toBe(true)
+  })
+
+  test('never exceeds two concurrent droid exec runs', async () => {
+    const entries = [
+      entry(1764092400000, NAZAR),
+      entry(1764092401000, NAZAR),
+      entry(1764092402000, NAZAR),
+      entry(1764092403000, NAZAR),
+      entry(1764092404000, NAZAR),
+    ]
+    const {env, droidState} = setup(entries, {FAKE_DROID_SLEEP: '0.4'})
+    await runOnce(env)
+    const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
+    expect(counter.runs).toBe(5)
+    expect(counter.max).toBeLessThanOrEqual(2)
+  })
+
+  test('resumes after the stored cursor', async () => {
+    const {env, state} = setup([])
+    writeFileSync(join(state, 'cursor'), `1764092400000:${CHANNEL}:1764092400.000100\n`)
+    await runOnce(env)
+    expect(requests[0]?.path).toBe(`/inbox?since=1764092400000:${CHANNEL}:1764092400.000100`)
+  })
+
+  test('the STOP file idles the runner without touching the inbox', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)])
+    writeFileSync(join(state, 'STOP'), '')
+    await runOnce(env)
+    expect(requests).toHaveLength(0)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+  })
+
+  test('an acked duplicate (already handled) spawns no second run', async () => {
+    const first = entry(1764092400000, NAZAR)
+    const {env, droidState} = setup([first, first])
+    await runOnce(env)
+    const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
+    expect(counter.runs).toBe(1)
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(2)
+  })
+
+  test('a droid that cannot be spawned loses nothing: no ack, no cursor, no leftover file', async () => {
+    const entries = [entry(1764092400000, NAZAR)]
+    const {env, state} = setup(entries, {FAST_LANE_DROID_CMD: '/nonexistent/droid-binary'})
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('could not start droid')
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+    expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
+    expect(readdirSync(join(state, 'active'))).toEqual([])
+  })
+
+  test('a stale pre-existing envelope file is replaced, never treated as a live run', async () => {
+    const first = entry(1764092400000, NAZAR)
+    const {env, droidState} = setup([first])
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    writeFileSync(join(env.FAST_LANE_TMP_DIR as string, `fastlane-${first.envelope.ts}.json`), '{"stale": true}')
+
+    await runOnce(env)
+
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    const seen = readFileSync(join(droidState, 'envelopes.jsonl'), 'utf8').trim().split('\n')
+    expect(JSON.parse(seen[0] ?? '').user).toBe(NAZAR)
+  })
+
+  test('a redelivery after a crash between spawn and ack is acked from the handled marker, never re-run', async () => {
+    const first = entry(1764092400000, NAZAR)
+    const {env, state, droidState, failAcks} = setup([first])
+    failAcks(1) // the crash window: the run is live but the ack fails, so the entry comes back
+    await runOnce(env)
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+
+    await runOnce(env) // the redelivery: the marker says the envelope was handled
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    expect(readFileSync(join(state, 'cursor'), 'utf8').trim()).toBe(first.id)
+  })
+
+  const malformed: [string, unknown][] = [
+    ['a traversal id', {...entry(1764092400000, NAZAR), id: '../../../etc/passwd'}],
+    ['an absolute id', {...entry(1764092400000, NAZAR), id: '/tmp/evil'}],
+    [
+      'a malformed envelope timestamp',
+      {...entry(1764092400000, NAZAR), envelope: {...entry(1764092400000, NAZAR).envelope, ts: 'not-a-ts'}},
+    ],
+    [
+      'a wrong source',
+      {...entry(1764092400000, NAZAR), envelope: {...entry(1764092400000, NAZAR).envelope, source: 'evil'}},
+    ],
+  ]
+  test.each(malformed)('a batch with %s is rejected without side effects', async (_name, bad) => {
+    const {env, state, droidState} = setup([bad])
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('malformed inbox batch')
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+    expect(existsSync(join(droidState, 'counter.json'))).toBe(false)
+    expect(readdirSync(join(state, 'active'))).toEqual([])
+  })
+
+  test('the cursor covers only a contiguous acked prefix: a failed ack stops the batch', async () => {
+    const entries = [entry(1764092400000, 'U000TESTSOMEONE'), entry(1764092401000, NAZAR)]
+    const {env, state, droidState, failAcks} = setup(entries)
+    failAcks(1) // the first entry's ack fails; the second entry must not be processed behind it
+    await runOnce(env)
+
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+    expect(existsSync(join(droidState, 'counter.json'))).toBe(false)
+  })
+
+  test('a missing GNU timeout refuses to start rather than run unbounded', async () => {
+    const {env} = setup([entry(1764092400000, NAZAR)], {FAST_LANE_TIMEOUT_CMD: '/nonexistent/timeout'})
+    const {stdout, exitCode} = await runOnceRaw(env)
+
+    expect(exitCode).toBe(1)
+    expect(stdout).toContain('/nonexistent/timeout not found')
+    expect(requests).toHaveLength(0)
+  })
+
+  test('the default droid command is tilde-free and the plist sets PATH for launchd', async () => {
+    const script = [
+      'import importlib.util, json',
+      `spec = importlib.util.spec_from_file_location('flr', ${JSON.stringify(RUNNER)})`,
+      'm = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(m)',
+      'print(json.dumps(m.droid_command("PROMPT")))',
+    ].join('\n')
+    const env: Record<string, string | undefined> = {...process.env, FAST_LANE_TIMEOUT_CMD: ''}
+    delete env.FAST_LANE_DROID_CMD
+    const proc = Bun.spawn(['/usr/bin/python3', '-c', script], {env, stdout: 'pipe', stderr: 'pipe'})
+    const [stdout, , exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    expect(exitCode).toBe(0)
+    const cmd = JSON.parse(stdout) as string[]
+    expect(cmd.some((token) => token.includes('~'))).toBe(false)
+    expect(cmd[cmd.length - 1]).toBe('PROMPT')
+
+    const plist = readFileSync(join(import.meta.dir, '..', 'runner', 'com.crucible.fast-lane-runner.plist'), 'utf8')
+    expect(plist).toContain('<key>PATH</key>')
+  })
+
+  const TIMEOUT_BIN = [
+    '/usr/bin/timeout',
+    `${homedir()}/.local/opt/coreutils-9.12/bin/timeout`,
+    '/opt/homebrew/bin/gtimeout',
+  ].find((candidate) => existsSync(candidate))
+
+  test.skipIf(TIMEOUT_BIN === undefined)(
+    'a missing droid is caught before the spawn even with the timeout wrapper enabled',
+    async () => {
+      const {env} = setup([entry(1764092400000, NAZAR)], {
+        FAST_LANE_TIMEOUT_CMD: TIMEOUT_BIN as string,
+        FAST_LANE_DROID_CMD: '/nonexistent/droid-binary',
+      })
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('could not start droid')
+      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+      expect(existsSync(join(env.FAST_LANE_STATE_DIR as string, 'cursor'))).toBe(false)
+      expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
+    },
+  )
+
+  test.skipIf(TIMEOUT_BIN === undefined)('a run that ignores TERM is killed within the grace', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)], {
+      FAST_LANE_TIMEOUT_CMD: TIMEOUT_BIN as string,
+      FAST_LANE_TIMEOUT_S: '1',
+      FAST_LANE_KILL_AFTER_S: '1',
+    })
+    const stubborn = join(dir, 'stubborn.py')
+    writeFileSync(stubborn, 'import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n')
+    env.FAST_LANE_DROID_CMD = `/usr/bin/python3 ${stubborn}`
+    await runOnce(env)
+
+    const runs = readFileSync(join(state, 'runs.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    // TERM at 1 s, KILL after a 1 s grace: far under the 31 s an unbound run would take.
+    expect(runs.map((run) => run.outcome)).toEqual(['timeout'])
+    expect(runs[0]?.duration_s).toBeLessThan(10)
+  })
+
+  test('a restart adopts surviving runs and never exceeds the slots', async () => {
+    const entries = [entry(1764092400000, NAZAR), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
+    const {env, droidState} = setup(entries)
+    // A survivor of a previous runner: a live pid (this test process) holding one of the two slots.
+    const survivor = join(
+      env.FAST_LANE_STATE_DIR as string,
+      'active',
+      '1764092399000:C000TESTFASTLANE:1764092399.000100',
+    )
+    mkdirSync(survivor, {recursive: true})
+    writeFileSync(join(survivor, 'run.json'), runFile(process.pid, 2.5))
+
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('adopted run')
+    const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
+    // All three run, but the adopted survivor holds one slot: never two new runs at once.
+    expect(counter.runs).toBe(3)
+    expect(counter.max).toBe(1)
+  })
+
+  test('STOP interrupts a wait for a run slot: the staged entry never spawns', async () => {
+    const entries = [entry(1764092400000, NAZAR), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
+    const {env, state, droidState} = setup(entries, {FAST_LANE_SLOTS: '1', FAKE_DROID_SLEEP: '1.5'})
+    const pending = runOnceRaw(env)
+    const markerPath = join(state, 'handled', `${CHANNEL}-${entries[0]?.envelope.ts}`)
+    for (let waited = 0; waited < 100 && !existsSync(markerPath); waited += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    writeFileSync(join(state, 'STOP'), '')
+    const {exitCode} = await pending
+
+    expect(exitCode).toBe(0)
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+  })
+
+  test('an adopted run restores its handled marker, so the redelivery is acked, never re-run', async () => {
+    const adopted = entry(1764092400000, NAZAR)
+    const {env, state, droidState} = setup([adopted])
+    // The survivor: a live pid in the slot, but the crash took the handled marker with it.
+    const slot = join(state, 'active', adopted.id)
+    mkdirSync(slot, {recursive: true})
+    writeFileSync(join(slot, 'run.json'), runFile(process.pid, 1.5))
+
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('adopted run')
+    expect(stdout).toContain('was already handled; acking the redelivery')
+    expect(existsSync(join(droidState, 'counter.json'))).toBe(false)
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+    const marker = JSON.parse(readFileSync(join(state, 'handled', `${CHANNEL}-${adopted.envelope.ts}`), 'utf8'))
+    expect(marker.state).toBe('started')
+  })
+
+  test.each([['[]'], ['null'], ['"text"'], ['{}'], ['{"ok": true, "entries": "nope"}']])(
+    'a malformed top-level payload %s is left untouched',
+    async (body) => {
+      const {env, state} = setup(body)
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('malformed inbox batch')
+      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+      expect(existsSync(join(state, 'cursor'))).toBe(false)
+      expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
+    },
+  )
+
+  test('a slot whose pid no longer matches its stamp is recorded as lost, never adopted', async () => {
+    const entries = [entry(1764092400000, NAZAR), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
+    const {env, state, droidState} = setup(entries)
+    // Two stale slots: a reused pid (this process, but a stamp from before the "reboot"), a dead pid.
+    const reused = join(state, 'active', '1764092399000:C000TESTFASTLANE:1764092399.000100')
+    mkdirSync(reused, {recursive: true})
+    writeFileSync(join(reused, 'run.json'), runFile(process.pid, 42.5, 'bogus-stamp-from-before-the-reboot'))
+    const dead = join(state, 'active', '1764092398000:C000TESTFASTLANE:1764092398.000100')
+    mkdirSync(dead, {recursive: true})
+    writeFileSync(join(dead, 'run.json'), runFile(99999999, 7.5, 'whatever'))
+
+    const stdout = await runOnce(env)
+
+    expect(stdout).not.toContain('adopted run')
+    const runs = readFileSync(join(state, 'runs.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    // Both are recorded with their original wait times, then the slots are free for real runs.
+    const lost = runs.filter((run) => run.outcome === 'lost')
+    expect(lost.map((run) => run.wait_s)).toEqual([7.5, 42.5])
+    expect(runs.filter((run) => run.outcome === 'done')).toHaveLength(3)
+    const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
+    expect(counter.runs).toBe(3)
+    expect(counter.max).toBe(2)
+  })
+
+  test('an unwritable staging dir stops the batch with a log, never a crash', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR), entry(1764092401000, NAZAR)])
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    chmodSync(env.FAST_LANE_TMP_DIR as string, 0o555)
+    try {
+      const proc = Bun.spawn(['/usr/bin/python3', RUNNER, '--once'], {env, stdout: 'pipe', stderr: 'pipe'})
+      const [stdout, , exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ])
+      expect(exitCode).toBe(0)
+      expect(stdout).toContain('could not stage the envelope')
+      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+      expect(existsSync(join(state, 'cursor'))).toBe(false)
+    } finally {
+      chmodSync(env.FAST_LANE_TMP_DIR as string, 0o755)
+    }
+  })
+
+  test('a rejected slot loses its started marker, so the redelivery runs again', async () => {
+    const adopted = entry(1764092400000, NAZAR)
+    const {env, state, droidState} = setup([adopted])
+    // Crash after the marker write, before the ack; the reboot reused the pid for this process.
+    const slot = join(state, 'active', adopted.id)
+    mkdirSync(slot, {recursive: true})
+    writeFileSync(join(slot, 'run.json'), runFile(process.pid, 5, 'bogus-stamp-from-before-the-reboot'))
+    mkdirSync(join(state, 'handled'), {recursive: true})
+    writeFileSync(
+      join(state, 'handled', `${CHANNEL}-${adopted.envelope.ts}`),
+      JSON.stringify({pid: process.pid, state: 'started'}),
+    )
+
+    const stdout = await runOnce(env)
+
+    expect(stdout).not.toContain('adopted run')
+    // The stale marker went down with the slot: the redelivery really ran and was acked.
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+  })
+
+  test('an adopted run that exits is reaped with its original wait and full duration', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)], {FAST_LANE_POLL_S: '0.2'})
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    // A bounded survivor: real process, real stamp, started two seconds "before the restart".
+    const survivor = Bun.spawn(['sleep', '1'])
+    const adoptedId = '1764092400000:C000TESTFASTLANE:1764092400.000100'
+    const slot = join(state, 'active', adoptedId)
+    mkdirSync(slot, {recursive: true})
+    writeFileSync(
+      join(slot, 'run.json'),
+      JSON.stringify({
+        pid: survivor.pid,
+        stamp: execSync(`ps -o lstart= -p ${survivor.pid}`).toString().trim(),
+        started_at: Date.now() / 1000 - 2,
+        wait_s: 33.5, // record_run rounds to one decimal
+      }),
+    )
+    const proc = Bun.spawn(['/usr/bin/python3', RUNNER], {env, stdout: 'pipe', stderr: 'pipe'})
+    try {
+      let record: {id?: string; outcome?: string; wait_s?: number; duration_s?: number} | undefined
+      for (let waited = 0; waited < 200 && !record; waited += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        if (existsSync(join(state, 'runs.jsonl'))) {
+          record = readFileSync(join(state, 'runs.jsonl'), 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+            .find((run) => run.outcome === 'adopted:exit')
+        }
+      }
+      expect(record).toMatchObject({id: adoptedId, wait_s: 33.5})
+      expect(record?.duration_s).toBeGreaterThanOrEqual(2)
+    } finally {
+      proc.kill()
+      await proc.exited
+    }
+  })
+
+  test('gtimeout on PATH is resolved when no explicit timeout command is set', async () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'fast-lane-bin-'))
+    const gtimeout = join(binDir, 'gtimeout')
+    writeFileSync(gtimeout, '#!/bin/sh\nexec "$@"\n', {mode: 0o755})
+    const script = [
+      'import importlib.util',
+      `spec = importlib.util.spec_from_file_location('flr', ${JSON.stringify(RUNNER)})`,
+      'm = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(m)',
+      'print(m.resolve_timeout())',
+    ].join('\n')
+    const env: Record<string, string | undefined> = {
+      PATH: `${binDir}:/usr/bin:/bin`,
+      HOME: process.env.HOME,
+    }
+    const proc = Bun.spawn(['/usr/bin/python3', '-c', script], {env, stdout: 'pipe', stderr: 'pipe'})
+    const [stdout, , exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    expect(exitCode).toBe(0)
+    expect(stdout.trim()).toBe(gtimeout)
+  })
+
+  test('finished runs are reaped during ordinary polling, not only when slots are full', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)], {FAST_LANE_POLL_S: '0.2'})
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    const proc = Bun.spawn(['/usr/bin/python3', RUNNER], {env, stdout: 'pipe', stderr: 'pipe'})
+    try {
+      const markerPath = join(state, 'handled', `${CHANNEL}-1764092400.000100`)
+      let done = false
+      for (let waited = 0; waited < 200 && !done; waited += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        done = existsSync(markerPath) && readFileSync(markerPath, 'utf8').includes('"done"')
+      }
+      expect(done).toBe(true)
+    } finally {
+      proc.kill()
+      await proc.exited
+    }
+    expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('"done"')
+  })
+})

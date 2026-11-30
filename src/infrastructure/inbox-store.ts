@@ -1,0 +1,47 @@
+import type {Envelope} from '@domain/envelope'
+
+/** Routed envelopes are pickup-able for one hour; the fast-lane runner polls every 15 seconds. */
+export const INBOX_TTL_SECONDS = 60 * 60
+/** One page is plenty for a 15 s poller; the caller's cursor carries the rest to the next call. */
+export const INBOX_PAGE_SIZE = 100
+
+export type InboxEntry = {id: string; envelope: Envelope}
+
+export type InboxStore = {
+  /** One entry per routed message; the object allocates the id inside put (see InboxQueue.put). */
+  put(channel: string, ts: string, envelope: Envelope): Promise<void>
+  /** Ids after `since`, in order (the 13-digit epoch prefix keeps lexicographic order chronological). */
+  list(since: string | undefined): Promise<InboxEntry[]>
+  delete(id: string): Promise<void>
+}
+
+/** `<ms>:<channel>:<ts>`: unique per message, and it sorts by arrival time until the year 2286. */
+export const inboxId = (nowMs: number, channel: string, ts: string): string => `${nowMs}:${channel}:${ts}`
+
+/**
+ * Boundary input on /inbox?since= and /inbox/ack: only ids inboxId can produce from a schema-valid Slack
+ * event reach the store (channel and ts shapes mirror the slack-event schema, the 13-digit ms prefix is ours).
+ */
+const ID_PATTERN = /^\d{13}:[A-Z][A-Z0-9]{1,63}:\d{1,10}\.\d{1,9}$/
+export const validInboxId = (id: string): boolean => ID_PATTERN.test(id)
+
+/**
+ * The inbox over its Durable Object binding. One object serializes every call, so pickup is consistent:
+ * a list can never skip an entry that a slower list response hid, and there is no per-key write rate
+ * limit to drop envelopes under a burst (the failure modes of the KV inbox this replaced).
+ */
+export function doInboxStore(namespace: DurableObjectNamespace): InboxStore {
+  const stub = () =>
+    namespace.get(namespace.idFromName('inbox')) as unknown as {
+      put(channel: string, ts: string, envelope: string): Promise<string>
+      list(since: string | undefined): Promise<InboxEntry[]>
+      ack(id: string): Promise<void>
+    }
+  return {
+    put: async (channel, ts, envelope) => {
+      await stub().put(channel, ts, JSON.stringify(envelope))
+    },
+    list: (since) => stub().list(since),
+    delete: (id) => stub().ack(id),
+  }
+}

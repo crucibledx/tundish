@@ -110,7 +110,8 @@ TypeScript Cloudflare Worker, Bun for install and tests, `wrangler` (a pinned `d
 build and deploy, `@cloudflare/workers-types` for the runtime types. The org layout applies: `src/domain/` (`zod`
 schemas, routing, envelope, ledger line; no I/O), `src/application/` (`handleSlackEvent`, `claimThread`, `readLedger`,
 `retryPending`, `reserve`), `src/infrastructure/` (router, signature check, Slack Web API client, relay client, KV
-store, the `RelayGate` Durable Object, logging), `src/index.ts` (`fetch`, `scheduled` and the `RelayGate` export). Unit tests use in-memory fakes for KV, `fetch` and the clock; no
+store, the `RelayGate` and `InboxQueue` Durable Objects, logging), `src/index.ts` (`fetch`, `scheduled` and the
+Durable Object exports). Unit tests use in-memory fakes for KV, `fetch` and the clock; no
 network. `AGENTS.md` changes "dedupe by `event_id`" to the message key below.
 
 ### Configuration
@@ -327,6 +328,32 @@ ignores events it does not know. Mirrored `/ledger` lines keep it working unchan
   (`recorded`, `delivered`, `ignored:<reason>`, `pending`, `failed`, `kv_limit`, `config_invalid`, `bad_payload`), `ws`,
   `via` and the relay status code. Never message text, user ids or names, tokens, secrets or relay URLs.
 
+### Fast-lane inbox
+
+Added after the spec, as an operational change (tundish#25): the workstream pollers pick messages up on their
+own cadence, which can leave Nazar waiting minutes for a reply. The fast lane closes that gap for his messages
+without changing what the pollers do.
+
+- The inbox is a second SQLite-backed Durable Object, `InboxQueue` (one instance, `idFromName('inbox')`), with
+  `put`, `list(after)` and `ack` RPC methods. Serialized single-instance execution gives consistent reads and
+  atomic writes with no list quota and no shared-key write rate limit, none of which a KV inbox can offer a
+  15-second poller on the free plan. Entries are keyed `<13-digit ms>:<channel>:<ts>` → envelope JSON and swept
+  once they are an hour old, on every `put` and `list` (Durable Object storage has no TTL). `put` allocates the
+  id inside the object from a high-water mark, so the id order is the insertion order even when deliveries
+  interleave; a caller never chooses an id, and the runner's cursor can never hide a late-arriving write.
+- `deliver()` taps every routed envelope into the inbox. The write starts with the delivery, is awaited with a
+  2-second budget after it, and a failed or stalled write is logged as `kv_limit` and never delays or fails the
+  delivery.
+- `GET /inbox?since=<id>` (Bearer `BRIDGE_TOKEN`, like the ledger) returns `{ok, entries}` oldest first, ids
+  strictly after `since`. A malformed `since` → 400, a store failure → 500 `list_failed`.
+- `POST /inbox/ack {id}` (same auth) deletes the entry; acking an unknown or expired id is still a 200, so a retry
+  after a crash never errors.
+- `runner/fast-lane-runner.py` (stdlib Python, `runner/fast-lane-runner.md` for setup) polls every 15 s under a
+  LaunchAgent, runs only Nazar's envelopes through a local `droid exec` (two at a time, 300 s bound with a 10 s
+  kill grace), acks each entry once its run is live, and keeps cursor, kill switch and run log in
+  `~/.workstream/fast-lane/`. Handled markers make redeliveries and runner restarts safe: a redelivered or
+  adopted run never executes twice. Everyone else's envelopes are acked and left to the workstream pollers.
+
 ### Deploy and secrets
 
 - `.github/workflows/ci.yml` calls the org CI (`loop-ci.yml`): format check, lint, typecheck, `bun test`, and build
@@ -341,7 +368,7 @@ ignores events it does not know. Mirrored `/ledger` lines keep it working unchan
   3. `scripts/check-health.sh <deployment-url>` calls `/health` and fails the job on anything but 200, printing only
      the `error` field.
 - The workflow has `concurrency: deploy` without cancel-in-progress, so two merges never overlap their deploys.
-- `wrangler.jsonc` declares the `RelayGate` Durable Object binding and its `new_sqlite_classes` migration (available on
+- `wrangler.jsonc` declares the `RelayGate` and `InboxQueue` Durable Object bindings and their `new_sqlite_classes` migrations (available on
   the free plan).
 - The KV namespace is a binding without an id; wrangler's automatic provisioning creates it on the first deploy and
   keeps it linked. If provisioning fails, Nazar creates the namespace and its id is committed (it is not a secret).
@@ -415,20 +442,23 @@ and the Worker filters.
 
 | Resource | Free limit | Expected use per day |
 |----------|------------|----------------------|
-| Worker requests | 100,000 | ~1,100 (700 events, 144 cron runs, ~150 ledger polls, claims, ~50 Root reservations) |
+| Worker requests | 100,000 | ~7,000 (700 events, 144 cron runs, ~150 ledger polls, claims, ~50 Root reservations, ~5,900 fast-lane polls and acks) |
 | CPU per request | 10 ms | ~1-3 ms: one HMAC and one JSON parse; network waits do not count |
 | Subrequests per request | 50 | ≤ ~12 per event; ≤ ~36 per cron run (8 entries) |
 | Cron triggers per account | 5 | 1 |
-| KV reads | 100,000 | ~400 (dedupe and thread lookups) |
-| KV writes | 1,000 | ~300 (1 per message, 1 more per top-level, 1 per claim, rare pending and alerts) |
-| Durable Object requests | 100,000 | ~250 (1 reservation per delivery, bridge and Root) |
-| Durable Object rows written | 100,000 | ~500 (1 per reservation, plus deletes of past hours) |
-| KV lists | 1,000 | ~300 (144 cron, ~150 ledger polls) |
+| KV reads | 100,000 | ~600 (dedupe and thread lookups, ledger pagination) |
+| KV writes | 1,000 | ~350 (1 record per message, 1 more per top-level, 1 per claim, rare pending and alerts) |
+| Durable Object requests | 100,000 | ~12,500 (~5,760 fast-lane polls, ~5,760 acks, ~700 inbox puts, ~250 reservations) |
+| Durable Object rows written | 100,000 | ~1,200 (~700 inbox entries and their deletes, ~500 reservations) |
+| KV lists | 1,000 | ~300 (144 cron runs, ~150 ledger polls) |
 | KV storage | 1 GB | under 5 MB (records under 1 KB, 35-day TTL) |
 
-KV writes are the first limit, at about 600 human messages a day; past it the bridge still delivers (dedupe and ledger are
-lost and logged as `kv_limit`). KV lists come next. The fix for both is Workers Paid ($5 a month). The real cost driver
-is outside Cloudflare: every delivered message is a workstream model turn, bounded per workstream by D8.
+KV writes are the first limit, at about 700 human messages a day (one record write, plus the top-level thread
+claim); past it the bridge still delivers (dedupe and ledger are lost and logged as `kv_limit`). Durable Object
+requests come next: the fast-lane poll and ack cadence dominates them, and at 100,000 a day the 15-second polling
+fits with room for about a day's worth of catch-up lists. The fix for both is Workers Paid ($5 a month). The real
+cost driver is outside Cloudflare: every delivered message is a workstream model turn, bounded per workstream by
+D8.
 
 ## Open questions
 

@@ -1,0 +1,71 @@
+# Fast-lane runner
+
+The worker half of the fast lane (see `specs/0001-slack-bridge.md`, "Fast-lane inbox") writes every routed
+envelope to a KV inbox. This runner polls that inbox from the Crucible Mac mini and hands Nazar's messages to a
+local `droid exec`, which answers in the Slack thread within about a minute and forwards the message to the
+workstream's relay. Messages from anyone else are acked and left to the workstream pollers.
+
+## What it needs
+
+- macOS with the system `python3` (3.9+; stdlib only, nothing to install for Python itself).
+- GNU `timeout` (coreutils) to bound every run at 300 s: TERM at the limit, KILL 10 s later. The runner
+  resolves it in this order: `FAST_LANE_TIMEOUT_CMD` when set (empty disables the wrapper, a test hook),
+  then `gtimeout` and `timeout` on PATH (`brew install coreutils` installs `gtimeout`), then
+  `~/.local/opt/coreutils-9.12/bin/timeout`. With none found it refuses to start (an unbounded droid could
+  hold both run slots forever). The KILL is a process-group kill, so a run that ignores TERM still dies
+  within the grace; such a run can surface in `runs.jsonl` as `timeout` with the timeout wrapper itself
+  dying by signal, which is expected.
+- `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
+  Slack connector configured (the reply is posted through it).
+- `~/.workstream/bridge.json` with all four fields:
+  ```json
+  {
+    "url": "https://<tundish worker host>",
+    "token": "<BRIDGE_TOKEN>",
+    "channel": "<#crucible-work channel id>",
+    "nazar": "<Nazar's Slack user id>"
+  }
+  ```
+  `token` is the same value the worker checks on `/inbox` and `/inbox/ack`; `channel` and `nazar` select which
+  envelopes the fast lane runs (only Nazar's) and which channel the reply prompt checks. The ids are config,
+  not code, so the repo's secret scan never sees them.
+- `~/crucible-agents/.workstream/reports/root/forward.py` (Root's relay forwarder) and the workstream state
+  files the reply prompt reads.
+
+## Install
+
+```sh
+mkdir -p ~/.workstream/fast-lane
+cp runner/com.crucible.fast-lane-runner.plist ~/Library/LaunchAgents/
+# Adjust the two /Users/smith paths in the plist if the account or checkout differs.
+launchctl load ~/Library/LaunchAgents/com.crucible.fast-lane-runner.plist
+```
+
+The LaunchAgent starts the runner at login and restarts it if it crashes (KeepAlive, 10 s throttle).
+
+## Operate
+
+State lives in `~/.workstream/fast-lane/`:
+
+- `STOP` — `touch ~/.workstream/fast-lane/STOP` idles the runner (kill switch); remove it to resume.
+- `cursor` — last acked inbox id; delete it to re-read the whole inbox (entries expire after one hour).
+- `active/` — one directory per running `droid exec`, at most two at a time, each with a `run.json`
+  (pid, process start stamp, original start time and wait). After a crash or replacement the runner
+  adopts the survivors it finds here — but only when pid _and_ start stamp match, so a pid reused
+  after a reboot is never adopted — and records the rest as `lost` with their original timings.
+- `handled/` — one marker per envelope (`{pid, state}`), so a redelivery is acked without re-running and
+  a crash between spawn and ack never re-runs the message; markers are swept after two days.
+- `runs.jsonl` — one line per run: `wait_s` (Slack message to run start, the latency we care about),
+  `outcome` (`done`, `timeout`, `failed:<rc>`, plus `adopted:exit` for a run a previous runner
+  started and `lost` for one that died before this runner could adopt it), `duration_s`.
+- `exec.log` — droid output per run; `runner.log` — the runner's own stdout via the LaunchAgent.
+
+Logs: `tail -f ~/.workstream/fast-lane/runner.log`. Unload with
+`launchctl unload ~/Library/LaunchAgents/com.crucible.fast-lane-runner.plist`.
+
+## Test hooks (used by `test/fast-lane-runner.test.ts`)
+
+Every path and command is an environment variable: `FAST_LANE_STATE_DIR`, `FAST_LANE_BRIDGE_JSON`,
+`FAST_LANE_POLL_S`, `FAST_LANE_SLOTS`, `FAST_LANE_NAZAR`, `FAST_LANE_DROID_CMD` (the whole droid command line,
+without the prompt), `FAST_LANE_TIMEOUT_CMD` (empty disables the timeout wrapper), `FAST_LANE_TMP_DIR`.
+`--once` runs a single poll, waits for the runs it started, and exits.
