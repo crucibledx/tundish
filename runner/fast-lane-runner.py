@@ -267,19 +267,14 @@ def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
     escape or quote characters) or an unquoted plain token. Anything else — comments, operators,
     concatenated quoting — is skipped with a line-number warning rather than injected literally, so
     it can never overwrite a good inherited value. File values override the inherited environment,
-    exactly like the shell source in ~/.local/bin/droid-daemon."""
+    exactly like the shell source in ~/.local/bin/droid-daemon. A missing or unreadable file raises
+    OSError before the spawn: with credentials only in that file the child would start
+    unauthenticated, fail, and the acked message would be lost; raising keeps the inbox entry for
+    the next poll. An empty path disables the injection (tests)."""
     if not path:
         return {}
-    try:
-        text = Path(path).read_text()
-    except FileNotFoundError:
-        log(f'warning: {path} not found; droid exec inherits the runner environment')
-        return {}
-    except OSError as exc:
-        log(f'warning: cannot read {path}: {exc}; droid exec inherits the runner environment')
-        return {}
     env: dict[str, str] = {}
-    for lineno, line in enumerate(text.splitlines(), 1):
+    for lineno, line in enumerate(Path(path).read_text().splitlines(), 1):
         if not line.strip() or line.lstrip().startswith('#'):
             continue
         match = ASSIGNMENT.fullmatch(line)

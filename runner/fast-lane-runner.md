@@ -30,7 +30,9 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
   file the `~/.local/bin/droid-daemon` wrapper sources, so the fast lane and the daemon share one
   credential. Rotating the key is a Nazar credential change: ask him in the fast-lane Slack thread
   (ts 1796051444.764389) with the exact steps and the file path, never the value; the runner reads the
-  file at each spawn, so no daemon restart is needed.
+  file at each spawn, so no daemon restart is needed. A missing or unreadable file stops the spawn
+  before the inbox entry is acked, so the message stays for the next poll instead of being lost to an
+  unauthenticated run.
 - `~/crucible-agents/.workstream/bridge.json` with all four fields (the daemon plist deliberately points
   the runner at it via `FAST_LANE_BRIDGE_JSON` — the configuration's canonical home on the Mac mini;
   without that override the runner would fall back to `~/.workstream/bridge.json`):

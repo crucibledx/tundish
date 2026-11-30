@@ -639,28 +639,28 @@ describe('fast-lane runner', () => {
     expect(childEnv.quoted).toBe('with space')
   })
 
-  test('a missing daemon env file warns and still runs with the inherited environment', async () => {
-    const {env, state, droidState} = setup([entry(1764092400000, NAZAR)])
+  test('a missing daemon env file loses nothing: no spawn, no ack, no cursor', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)])
     env.FAST_LANE_DAEMON_ENV = join(dir, 'no-such-daemon.env')
     const stdout = await runOnce(env)
 
-    const childEnv = JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8'))
-    expect(childEnv.auth).toBeNull()
-    expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('"done"')
-    expect(stdout).toContain('not found')
+    // The run would start unauthenticated and lose the message, so it must not start at all.
+    expect(stdout).toContain('could not start droid')
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
   })
 
-  test('an unreadable daemon env warns with the OS error and still runs', async () => {
-    const {env, state, droidState} = setup([entry(1764092400000, NAZAR)])
+  test('an unreadable daemon env file loses nothing: no spawn, no ack, no cursor', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)])
     const daemonEnv = join(dir, 'daemon.env')
     writeFileSync(daemonEnv, 'FAST_LANE_TEST_AUTH=must-not-leak\n')
     chmodSync(daemonEnv, 0o000)
     env.FAST_LANE_DAEMON_ENV = daemonEnv
     const stdout = await runOnce(env)
 
-    expect(stdout).toContain('cannot read')
-    expect(JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8')).auth).toBeNull()
-    expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('"done"')
+    expect(stdout).toContain('could not start droid')
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
   })
 
   test('loads ~/.config/droid/daemon.env by default when FAST_LANE_DAEMON_ENV is unset', async () => {
