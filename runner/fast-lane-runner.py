@@ -258,6 +258,14 @@ class StopRequested(Exception):
     """The STOP file appeared while a run waited for a slot; the staged envelope must not spawn."""
 
 
+def process_stamp(pid: int) -> str:
+    """The process's start time: a bare pid is reused after a reboot; pid + start time is not."""
+    try:
+        return subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(pid)], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ''
+
+
 class AdoptedProc:
     """A run started by a previous runner process and still alive; counted toward the slots so a
     restart never exceeds SLOTS concurrent droids. Its exit code is unknown; exit is observed by pid."""
@@ -274,14 +282,21 @@ class Runs:
 
     def __init__(self) -> None:
         self.children: dict = {}
-        # Adopt the survivors of a crashed or replaced runner: their slot directories and pid files
+        # Adopt the survivors of a crashed or replaced runner: their slot directories and run files
         # are still here, and their markers say "started".
         for slot in sorted(ACTIVE.iterdir()):
             try:
-                pid = int((slot / 'pid').read_text().strip())
-            except (OSError, ValueError):
-                pid = 0
-            if not pid_alive(pid):
+                info = json.loads((slot / 'run.json').read_text())
+                pid, stamp = int(info['pid']), str(info['stamp'])
+                started_at, wait_s = float(info['started_at']), float(info['wait_s'])
+            except (OSError, ValueError, KeyError, TypeError):
+                pid, stamp, started_at, wait_s = 0, '', 0.0, 0.0
+            if not (pid > 0 and stamp and pid_alive(pid) and process_stamp(pid) == stamp):
+                # Dead — or worse, a reused pid belonging to someone else after a reboot. Record the
+                # run with its original timings and free the slot; the redelivery starts it fresh.
+                if started_at:
+                    record_run(slot.name, wait_s, 'lost', time.time() - started_at)
+                    log(f'run {slot.name} died before this runner started; recorded as lost')
                 for child in slot.iterdir():
                     child.unlink()
                 slot.rmdir()
@@ -289,10 +304,10 @@ class Runs:
             parts = slot.name.split(':')
             marker_key = f'{parts[1]}-{parts[2]}' if len(parts) == 3 else slot.name
             if read_marker(marker_key) is None:
-                # The pid file predates the marker (a crash between the two writes): restore it, or
+                # The run file predates the marker (a crash between the two writes): restore it, or
                 # the redelivery of this very id would spawn the same envelope a second time.
                 write_marker(marker_key, {'pid': pid, 'state': 'started'})
-            self.children[AdoptedProc(pid)] = (slot.name, marker_key, time.monotonic(), 0.0)
+            self.children[AdoptedProc(pid)] = (slot.name, marker_key, started_at, wait_s)
             log(f'adopted run {slot.name} (pid {pid})')
 
     def reap(self) -> None:
@@ -300,6 +315,9 @@ class Runs:
             rc = proc.poll()
             if rc is None:
                 continue
+            # Adopted runs carry their original wall-clock start and wait from run.json; the runs
+            # this process started measure from the monotonic clock.
+            duration = time.time() - started if isinstance(proc, AdoptedProc) else time.monotonic() - started
             if isinstance(proc, AdoptedProc):
                 outcome = 'adopted:exit'
             elif rc == 0:
@@ -310,8 +328,8 @@ class Runs:
                 outcome = 'timeout'
             else:
                 outcome = f'failed:{rc}'
-            record_run(inbox_id, wait_s, outcome, time.monotonic() - started)
-            log(f'run {inbox_id} {outcome} after {time.monotonic() - started:.1f}s')
+            record_run(inbox_id, wait_s, outcome, duration)
+            log(f'run {inbox_id} {outcome} after {duration:.1f}s')
             marker = read_marker(marker_key)
             if marker is not None:
                 write_marker(marker_key, {**marker, 'state': 'done'})
@@ -360,7 +378,18 @@ class Runs:
             envelope_file.unlink(missing_ok=True)
             slot.rmdir()
             raise
-        (slot / 'pid').write_text(str(proc.pid))
+        # run.json proves the run's identity (a reused pid after a reboot must not be adopted) and
+        # keeps its original timings for a future runner's reap.
+        (slot / 'run.json').write_text(
+            json.dumps(
+                {
+                    'pid': proc.pid,
+                    'stamp': process_stamp(proc.pid),
+                    'started_at': time.time(),
+                    'wait_s': max(wait_s, 0.0),
+                }
+            )
+        )
         write_marker(handled_key(envelope), {'pid': proc.pid, 'state': 'started'})
         self.children[proc] = (inbox_id, handled_key(envelope), time.monotonic(), max(wait_s, 0.0))
         log(f'run {inbox_id} started (pid {proc.pid}, waited {wait_s:.1f}s)')
@@ -418,6 +447,11 @@ def poll_once(bridge: Bridge, runs: Runs) -> None:
                 continue
             try:
                 envelope_file = write_envelope(envelope)
+            except OSError as exc:
+                # Staging failed before any run existed: log and stop the batch, nothing to clean up.
+                log(f'could not stage the envelope for {inbox_id}: {exc}; the entry stays in the inbox')
+                break
+            try:
                 runs.start(inbox_id, envelope, envelope_file, exec_log, bridge.channel)
             except StopRequested:
                 envelope_file.unlink(missing_ok=True)

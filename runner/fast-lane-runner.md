@@ -49,13 +49,15 @@ State lives in `~/.workstream/fast-lane/`:
 
 - `STOP` — `touch ~/.workstream/fast-lane/STOP` idles the runner (kill switch); remove it to resume.
 - `cursor` — last acked inbox id; delete it to re-read the whole inbox (entries expire after one hour).
-- `active/` — one directory per running `droid exec`, at most two at a time. After a crash or
-  replacement, the runner adopts the survivors it finds here (a live pid in `active/<id>/pid` counts
-  toward the slots) and removes the slots whose runs are gone.
+- `active/` — one directory per running `droid exec`, at most two at a time, each with a `run.json`
+  (pid, process start stamp, original start time and wait). After a crash or replacement the runner
+  adopts the survivors it finds here — but only when pid _and_ start stamp match, so a pid reused
+  after a reboot is never adopted — and records the rest as `lost` with their original timings.
 - `handled/` — one marker per envelope (`{pid, state}`), so a redelivery is acked without re-running and
   a crash between spawn and ack never re-runs the message; markers are swept after two days.
 - `runs.jsonl` — one line per run: `wait_s` (Slack message to run start, the latency we care about),
-  `outcome` (`done`, `timeout`, `failed:<rc>`), `duration_s`.
+  `outcome` (`done`, `timeout`, `failed:<rc>`, plus `adopted:exit` for a run a previous runner
+  started and `lost` for one that died before this runner could adopt it), `duration_s`.
 - `exec.log` — droid output per run; `runner.log` — the runner's own stdout via the LaunchAgent.
 
 Logs: `tail -f ~/.workstream/fast-lane/runner.log`. Unload with

@@ -48,8 +48,12 @@ export function ackCall(rows: InboxRows, id: string): void {
 /** An in-memory store, for the class's tests and the test double of the binding. */
 export function memoryInboxRows(): InboxRows {
   const entries = new Map<string, {envelope: string; createdMs: number}>()
+  let high: string | undefined
   return {
-    upsert: (id, envelope, createdMs) => entries.set(id, {envelope, createdMs}),
+    upsert: (id, envelope, createdMs) => {
+      entries.set(id, {envelope, createdMs})
+      if (high === undefined || id > high) high = id
+    },
     after: (since, limit) =>
       [...entries.keys()]
         .sort()
@@ -62,7 +66,8 @@ export function memoryInboxRows(): InboxRows {
     removeBefore: (createdMs) => {
       for (const [id, entry] of [...entries]) if (entry.createdMs < createdMs) entries.delete(id)
     },
-    maxId: () => [...entries.keys()].sort().at(-1),
+    // The high-water mark outlives the entries: an acked or swept id must still bound allocation.
+    maxId: () => high,
   }
 }
 
@@ -70,6 +75,7 @@ function sqlInboxRows(sql: SqlStorage): InboxRows {
   sql.exec(
     'CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, envelope TEXT NOT NULL, created_ms INTEGER NOT NULL)',
   )
+  sql.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
   return {
     upsert: (id, envelope, createdMs) => {
       sql.exec(
@@ -77,6 +83,11 @@ function sqlInboxRows(sql: SqlStorage): InboxRows {
         id,
         envelope,
         createdMs,
+      )
+      // The high-water mark outlives the entries: an acked or swept id must still bound allocation.
+      sql.exec(
+        "INSERT INTO meta (key, value) VALUES ('max_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE excluded.value > meta.value",
+        id,
       )
     },
     after: (since, limit) =>
@@ -97,7 +108,7 @@ function sqlInboxRows(sql: SqlStorage): InboxRows {
     removeBefore: (createdMs) => {
       sql.exec('DELETE FROM entries WHERE created_ms < ?', createdMs)
     },
-    maxId: () => sql.exec<{id: string}>('SELECT id FROM entries ORDER BY id DESC LIMIT 1').toArray()[0]?.id,
+    maxId: () => sql.exec<{value: string}>("SELECT value FROM meta WHERE key = 'max_id'").toArray()[0]?.value,
   }
 }
 

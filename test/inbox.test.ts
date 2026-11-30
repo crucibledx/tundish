@@ -3,7 +3,7 @@ import {describe, expect, test} from 'bun:test'
 import {relayEnvelope} from '@domain/envelope'
 import type {RouteDecision} from '@domain/route'
 import {DEFAULT_TIMING, deliver} from '@application/deliver'
-import {putCall} from '@infrastructure/inbox-queue'
+import {ackCall, putCall} from '@infrastructure/inbox-queue'
 import {INBOX_TTL_SECONDS, inboxId, validInboxId} from '@infrastructure/inbox-store'
 
 import worker from '../src/index'
@@ -91,6 +91,16 @@ describe('/inbox', () => {
     const all = (await (await get(env, null)).json()) as {entries: {id: string; envelope: {text: string}}[]}
     expect(all.entries).toHaveLength(1)
     expect(all.entries[0]?.envelope.text).toBe('fresh')
+  })
+
+  test('the allocation high-water mark survives acks and sweeps', () => {
+    const queue = fakeInboxQueue()
+    const first = putCall(queue.rows, 'C000TEST', TS, '{}', NOW_MS)
+    ackCall(queue.rows, first)
+    // The largest id is gone from the entries, yet a slower request's clock must not reuse it:
+    // the runner's cursor is already at first.
+    const second = putCall(queue.rows, 'C000TEST', TS, '{}', NOW_MS - 60_000)
+    expect(second > first).toBe(true)
   })
 
   test('a store failure → 500 list_failed, never a partial batch', async () => {

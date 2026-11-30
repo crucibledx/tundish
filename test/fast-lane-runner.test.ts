@@ -1,4 +1,5 @@
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {execSync} from 'node:child_process'
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {homedir, tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, describe, expect, test} from 'bun:test'
@@ -31,6 +32,15 @@ const entry = (ms: number, user: string) => {
   const ts = `${String(ms).slice(0, 10)}.000100`
   return {id: inboxId(ms, ts), envelope: envelope(user, ts)}
 }
+
+/** The run.json a live run leaves in its slot; the stamp ties the pid to this boot's process. */
+const runFile = (pid: number, waitS: number, stamp?: string) =>
+  JSON.stringify({
+    pid,
+    stamp: stamp ?? execSync(`ps -o lstart= -p ${pid}`).toString().trim(),
+    started_at: Date.now() / 1000 - 3,
+    wait_s: waitS,
+  })
 
 // The fake droid counts concurrent runs under a lock, so the two-slot semaphore is observable.
 const FAKE_DROID = `
@@ -371,7 +381,7 @@ describe('fast-lane runner', () => {
       '1764092399000:C000TESTFASTLANE:1764092399.000100',
     )
     mkdirSync(survivor, {recursive: true})
-    writeFileSync(join(survivor, 'pid'), String(process.pid))
+    writeFileSync(join(survivor, 'run.json'), runFile(process.pid, 2.5))
 
     const stdout = await runOnce(env)
 
@@ -404,7 +414,7 @@ describe('fast-lane runner', () => {
     // The survivor: a live pid in the slot, but the crash took the handled marker with it.
     const slot = join(state, 'active', adopted.id)
     mkdirSync(slot, {recursive: true})
-    writeFileSync(join(slot, 'pid'), String(process.pid))
+    writeFileSync(join(slot, 'run.json'), runFile(process.pid, 1.5))
 
     const stdout = await runOnce(env)
 
@@ -428,6 +438,53 @@ describe('fast-lane runner', () => {
       expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
     },
   )
+
+  test('a slot whose pid no longer matches its stamp is recorded as lost, never adopted', async () => {
+    const entries = [entry(1764092400000, NAZAR), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
+    const {env, state, droidState} = setup(entries)
+    // Two stale slots: a reused pid (this process, but a stamp from before the "reboot"), a dead pid.
+    const reused = join(state, 'active', '1764092399000:C000TESTFASTLANE:1764092399.000100')
+    mkdirSync(reused, {recursive: true})
+    writeFileSync(join(reused, 'run.json'), runFile(process.pid, 42.5, 'bogus-stamp-from-before-the-reboot'))
+    const dead = join(state, 'active', '1764092398000:C000TESTFASTLANE:1764092398.000100')
+    mkdirSync(dead, {recursive: true})
+    writeFileSync(join(dead, 'run.json'), runFile(99999999, 7.5, 'whatever'))
+
+    const stdout = await runOnce(env)
+
+    expect(stdout).not.toContain('adopted run')
+    const runs = readFileSync(join(state, 'runs.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    // Both are recorded with their original wait times, then the slots are free for real runs.
+    const lost = runs.filter((run) => run.outcome === 'lost')
+    expect(lost.map((run) => run.wait_s)).toEqual([7.5, 42.5])
+    expect(runs.filter((run) => run.outcome === 'done')).toHaveLength(3)
+    const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
+    expect(counter.runs).toBe(3)
+    expect(counter.max).toBe(2)
+  })
+
+  test('an unwritable staging dir stops the batch with a log, never a crash', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR), entry(1764092401000, NAZAR)])
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    chmodSync(env.FAST_LANE_TMP_DIR as string, 0o555)
+    try {
+      const proc = Bun.spawn(['/usr/bin/python3', RUNNER, '--once'], {env, stdout: 'pipe', stderr: 'pipe'})
+      const [stdout, , exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ])
+      expect(exitCode).toBe(0)
+      expect(stdout).toContain('could not stage the envelope')
+      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+      expect(existsSync(join(state, 'cursor'))).toBe(false)
+    } finally {
+      chmodSync(env.FAST_LANE_TMP_DIR as string, 0o755)
+    }
+  })
 
   test('gtimeout on PATH is resolved when no explicit timeout command is set', async () => {
     const binDir = mkdtempSync(join(tmpdir(), 'fast-lane-bin-'))
