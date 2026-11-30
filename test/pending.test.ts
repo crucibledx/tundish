@@ -144,7 +144,7 @@ describe('pending cron (AC-31)', () => {
     })
     await retryPending(fake.deps)
     const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
-    expect(texts).toContain('Sent to Root.')
+    expect(texts).not.toContain('Sent to Root.')
     expect(texts).toContain('Ember is not connected yet; sent to Root.')
     expect(fake.kv.calls.delete).toEqual([KEY(fallback.ts)])
   })
@@ -175,7 +175,7 @@ describe('pending cron (AC-31)', () => {
     expect(posts[0]?.body).toMatchObject({ws: 'root'})
     expect(fake.network.calls.find((call) => !call.url.includes('slack.com'))?.url).toBe('https://relay.test/root')
     const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
-    expect(texts).toContain('Sent to Root.')
+    expect(texts).not.toContain('Sent to Root.')
     expect(texts).toContain('Ember is not connected yet; sent to Root.')
     expect(fake.logs).toContainEqual({channel: 'C000TEST', ts: ember.ts, ws: 'root', outcome: 'delivered', status: 200})
     expect(fake.kv.calls.delete).toEqual([KEY(ember.ts)])
@@ -191,7 +191,7 @@ describe('pending cron (AC-31)', () => {
     expect(fake.kv.calls.delete).toHaveLength(0)
   })
 
-  test('a 2xx acks and deletes: eyes for a reply, the thread reply for a top-level message', async () => {
+  test('a 2xx acks and deletes: eyes for a reply, no further ack for a top-level message', async () => {
     const fake = fakeDelivery()
     restore = fake.restore
     const reply = relayEnvelope(
@@ -210,7 +210,8 @@ describe('pending cron (AC-31)', () => {
       url: 'https://slack.com/api/reactions.add',
       body: {channel: 'C000TEST', timestamp: '1764092400.000200', name: 'eyes'},
     })
-    expect(slack.map((call) => call.body?.text)).toContain('Sent to Forge.')
+    const texts = slack.map((call) => call.body?.text)
+    expect(texts.some((text) => typeof text === 'string' && text.startsWith('Sent to '))).toBe(false)
     expect(fake.kv.calls.delete.sort()).toEqual([KEY(reply.ts), KEY(TOP.ts)].sort())
   })
 

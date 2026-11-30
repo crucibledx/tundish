@@ -65,7 +65,10 @@ async function notice(deps: DeliveryDeps, fields: LogFields, post: () => Promise
   }
 }
 
-/** The D1 ack, and the "not connected" note; both only after a 2xx (AC-32). */
+/**
+ * The D1 ack for a reply, and the "not connected" note; both only after a 2xx (AC-32). A top-level message is
+ * acked when it is routed (the instant ack in handle-slack-event), so a 2xx adds nothing for it.
+ */
 export async function ack(
   deps: DeliveryDeps,
   envelope: Envelope,
@@ -73,9 +76,7 @@ export async function ack(
   unconnected: Workstream | undefined,
 ): Promise<void> {
   const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
-  if (envelope.kind === 'top') {
-    await notice(deps, fields, () => deps.slack.postMessage(envelope.channel, NOTICES.ack(envelope.ws), envelope.ts))
-  } else {
+  if (envelope.kind !== 'top') {
     await notice(deps, fields, () => deps.slack.addReaction(envelope.channel, envelope.ts, 'eyes'))
   }
   if (unconnected !== undefined) {

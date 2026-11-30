@@ -3,7 +3,7 @@ import {afterEach, beforeEach, describe, expect, type Mock, setSystemTime, spyOn
 import worker from '../src/index'
 import {clearUserNameCache} from '../src/infrastructure/slack-client'
 import {FAKE_SECRETS, fakeCtx, fakeEnv, trackingCtx} from './support/env'
-import {okFetch, relayPosts, stubFetch} from './support/fetch'
+import {okFetch, relayPosts, slackCalls, stubFetch} from './support/fetch'
 import {fakeKv} from './support/kv'
 import {messagePayload, NOW_SECONDS, postEvent, slackRequest} from './support/slack'
 
@@ -330,6 +330,53 @@ describe('POST /slack/events', () => {
       for (const value of ['fake message text', 'fake-user-name', 'U000TEST']) {
         expect(logLines().join('\n')).not.toContain(value)
       }
+    })
+  })
+
+  describe('the instant ack (D1)', () => {
+    const postTexts = () =>
+      slackCalls(network.calls)
+        .filter((call) => call.method === 'chat.postMessage')
+        .map((call) => call.body)
+
+    test('a routed top-level message is answered at once, naming the workstream', async () => {
+      expect((await send(messagePayload({text: 'forge: hello'}), fakeKv())).status).toBe(200)
+      expect(postTexts()).toContainEqual({
+        channel: 'C000TEST',
+        text: 'Got it, routed to Forge. It will answer here.',
+        thread_ts: TS,
+      })
+    })
+
+    test('the instant ack replaces the post-acceptance reply: no "Sent to" after the 2xx', async () => {
+      await send(messagePayload(), fakeKv())
+      const texts = slackCalls(network.calls).map((call) => call.body?.text)
+      expect(texts).toContain('Got it, routed to Root. It will answer here.')
+      expect(texts.some((text) => typeof text === 'string' && text.startsWith('Sent to '))).toBe(false)
+    })
+
+    test('a retried event is a duplicate: the ack is not posted twice', async () => {
+      const kv = fakeKv()
+      await send(messagePayload(), kv)
+      await send(messagePayload(), kv)
+      const acks = postTexts().filter(
+        (body) => typeof body?.text === 'string' && body.text.startsWith('Got it, routed to '),
+      )
+      expect(acks).toHaveLength(1)
+    })
+
+    test('a reply keeps the eyes reaction and gets no instant ack', async () => {
+      const kv = fakeKv()
+      await kv.kv.put('thread:C000TEST:1764092000.000100', 'forge')
+      await send(messagePayload({ts: '1764092400.000200', thread_ts: '1764092000.000100'}), kv)
+      const slack = slackCalls(network.calls)
+      const texts = slack.map((call) => call.body?.text)
+      expect(texts.some((text) => typeof text === 'string' && text.startsWith('Got it, routed to '))).toBe(false)
+      expect(slack).toContainEqual({
+        method: 'reactions.add',
+        url: 'https://slack.com/api/reactions.add',
+        body: {channel: 'C000TEST', timestamp: '1764092400.000200', name: 'eyes'},
+      })
     })
   })
 

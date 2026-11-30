@@ -1,6 +1,7 @@
 import type {BridgeConfig, ConfigResult} from '@domain/config'
 import {messageRecord, recordKey} from '@domain/message-record'
-import {channelRoute, route} from '@domain/route'
+import {NOTICES} from '@domain/notices'
+import {channelRoute, route, type RouteDecision} from '@domain/route'
 import {
   filterMessage,
   type HumanMessage,
@@ -136,10 +137,32 @@ async function recordMessage(
   }
   if (recorded) log({...fields, outcome: OUTCOMES.RECORDED, ws: decision.ws, via: decision.via})
 
-  // Delivery and acks run after the 200; a surprise failure is logged, never thrown back at Slack.
+  // The instant ack and delivery run after the 200; a surprise failure is logged, never thrown back at Slack.
   waitUntil(
-    deliver(delivery, message, decision, payload.eventId).catch(() => {
+    (async () => {
+      if (decision.kind === MESSAGE_KINDS.TOP) await instantAck(delivery, message, decision, fields, log)
+      await deliver(delivery, message, decision, payload.eventId)
+    })().catch(() => {
       log({...fields, outcome: OUTCOMES.FAILED, ws: decision.ws, via: decision.via})
     }),
   )
+}
+
+/**
+ * The instant ack (D1): a routed top-level message is answered at once, so the requester sees where it went
+ * without waiting on the relay. Posted once — a retried event is a duplicate and returns before this — and a
+ * failure is logged like any failing Slack call, never blocking delivery (AC-32).
+ */
+async function instantAck(
+  delivery: DeliveryDeps,
+  message: HumanMessage,
+  decision: RouteDecision,
+  fields: LogFields,
+  log: SlackEventDeps['log'],
+): Promise<void> {
+  try {
+    await delivery.slack.postMessage(message.channel, NOTICES.instantAck(decision.ws), message.ts)
+  } catch {
+    log({...fields, outcome: OUTCOMES.FAILED, ws: decision.ws, via: decision.via})
+  }
 }

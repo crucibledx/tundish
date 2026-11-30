@@ -4,8 +4,8 @@ const capitalize = (ws: Workstream): string => ws.charAt(0).toUpperCase() + ws.s
 
 /** The exact notice strings of D1 and D2 (AC-32). */
 export const NOTICES = {
-  /** D1 ack for a top-level message, a reply in its thread, posted only after the relay answers 2xx. */
-  ack: (ws: Workstream): string => `Sent to ${capitalize(ws)}.`,
+  /** Instant ack for a top-level message, a reply in its thread, posted as soon as the message is routed. */
+  instantAck: (ws: Workstream): string => `Got it, routed to ${capitalize(ws)}. It will answer here.`,
   /** The directive or claim named a workstream with no relay; posted only after a 2xx to the fallback. */
   notConnected: (ws: Workstream, target: Workstream): string =>
     `${capitalize(ws)} is not connected yet; sent to ${capitalize(target)}.`,
