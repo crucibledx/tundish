@@ -140,8 +140,10 @@ async function recordMessage(
   // The instant ack and delivery run after the 200; a surprise failure is logged, never thrown back at Slack.
   waitUntil(
     (async () => {
-      if (decision.kind === MESSAGE_KINDS.TOP) await instantAck(delivery, message, decision, fields, log)
-      await deliver(delivery, message, decision, payload.eventId)
+      // The ack starts first but never delays delivery (AC-32): the two run alongside each other.
+      const acked =
+        decision.kind === MESSAGE_KINDS.TOP ? instantAck(delivery, message, decision, fields, log) : Promise.resolve()
+      await Promise.all([acked, deliver(delivery, message, decision, payload.eventId)])
     })().catch(() => {
       log({...fields, outcome: OUTCOMES.FAILED, ws: decision.ws, via: decision.via})
     }),

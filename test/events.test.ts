@@ -367,6 +367,61 @@ describe('POST /slack/events', () => {
       expect(logged()).toContainEqual(DELIVERED)
     })
 
+    test('the ack lands while the relay is still hanging: it never waits for delivery', async () => {
+      let releaseRelay!: (response: Response) => void
+      network.restore()
+      network = stubFetch((call) => {
+        if (call.url.includes('slack.com')) return okFetch(call)
+        return new Promise<Response>((resolve) => {
+          releaseRelay = resolve
+        })
+      })
+      const response = await postEvent(
+        await slackRequest(messagePayload()),
+        fakeEnv({}, {BRIDGE_KV: fakeKv().kv}),
+        track.ctx,
+      )
+      expect(response.status).toBe(200)
+      const deadline = Date.now() + 2_000
+      while (Date.now() < deadline && !network.calls.some((call) => !call.url.includes('slack.com'))) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      // The relay attempt has started and is still hanging, yet the ack already landed.
+      expect(slackCalls(network.calls).map((call) => call.body?.text)).toContain(
+        'Got it, routed to Root. It will answer here.',
+      )
+      releaseRelay(new Response('{}', {status: 200}))
+      await track.drain()
+      expect(logged()).toContainEqual(DELIVERED)
+    })
+
+    test('delivery does not wait on the ack: a hanging chat.postMessage cannot delay the relay (AC-32)', async () => {
+      let releaseAck!: (response: Response) => void
+      network.restore()
+      network = stubFetch((call) => {
+        if (call.url.includes('slack.com/api/chat.postMessage')) {
+          return new Promise<Response>((resolve) => {
+            releaseAck = resolve
+          })
+        }
+        return okFetch(call)
+      })
+      const response = await postEvent(
+        await slackRequest(messagePayload()),
+        fakeEnv({}, {BRIDGE_KV: fakeKv().kv}),
+        track.ctx,
+      )
+      expect(response.status).toBe(200)
+      const deadline = Date.now() + 2_000
+      while (Date.now() < deadline && !logged().some((line) => line.outcome === 'delivered')) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      // Delivered while the ack is still hanging; the deadline started when deliver() did, not after the ack.
+      expect(logged()).toContainEqual(DELIVERED)
+      releaseAck(Response.json({ok: true}))
+      await track.drain()
+    })
+
     test('the instant ack replaces the post-acceptance reply: no "Sent to" after the 2xx', async () => {
       await send(messagePayload(), fakeKv())
       const texts = slackCalls(network.calls).map((call) => call.body?.text)
