@@ -38,7 +38,9 @@ HTTP_S = float(os.environ.get('FAST_LANE_HTTP_S', '10'))
 TIMEOUT_S = os.environ.get('FAST_LANE_TIMEOUT_S', '300')
 # Grace between the TERM at TIMEOUT_S and the KILL; GNU timeout measures --kill-after from the TERM.
 KILL_AFTER_S = os.environ.get('FAST_LANE_KILL_AFTER_S', '10')
-DROID_CMD = os.environ.get('FAST_LANE_DROID_CMD', 'droid exec --cwd ~/crucible-agents --auto low')
+# --auto medium, not low: the reply posts through the Slack connector and runs forward.py, and
+# --auto low refuses those writes ("insufficient permission to proceed"), failing every run.
+DROID_CMD = os.environ.get('FAST_LANE_DROID_CMD', 'droid exec --cwd ~/crucible-agents --auto medium')
 TMP_DIR = Path(os.environ.get('FAST_LANE_TMP_DIR', '/tmp'))
 # Handled markers outlive the inbox TTL (1 h) by a wide margin; older ones are dropped at startup.
 HANDLED_KEEP_S = 2 * 24 * 60 * 60
