@@ -13,6 +13,11 @@ export type PendingEntry = {
   deadline: string
   /** The workstream the routing named but could not reach; the cron's ack still posts the not-connected note. */
   unconnected?: Workstream
+  /**
+   * Set when the request path already tried the instant ack (entries stored since it exists). Legacy entries
+   * predate it and owe the instant ack on the first successful cron retry; they never get a second one (D1).
+   */
+  instant_ack_attempted?: boolean
 }
 
 export type PendingKey = {key: string; not_before: string; deadline: string}

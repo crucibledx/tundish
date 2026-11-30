@@ -3,7 +3,15 @@ import {OUTCOMES} from '@infrastructure/logging'
 import type {PendingEntry} from '@infrastructure/pending-store'
 import {postRelay} from '@infrastructure/relay-client'
 
-import {ack, alertGiveUps, DEFAULT_TIMING, type DeliveryDeps, type DeliveryTiming, giveUp} from './deliver'
+import {
+  ack,
+  alertGiveUps,
+  DEFAULT_TIMING,
+  type DeliveryDeps,
+  type DeliveryTiming,
+  giveUp,
+  legacyInstantAck,
+} from './deliver'
 
 /** At most 8 entries per run: the free plan allows 50 subrequests (AC-31). */
 const MAX_PER_RUN = 8
@@ -116,6 +124,19 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
 
     if (result.type === 'accepted') {
       deps.log({...outFields, outcome: OUTCOMES.DELIVERED, status: result.status})
+      // A legacy top-level entry owes the instant ack, but only once (D1): the marker must be durable before
+      // the ack is posted, or a failed delete below would let the next retry post it again. If the marker
+      // cannot be persisted, the ack is skipped rather than risk a duplicate.
+      let owed = out.kind === 'top' && entry.instant_ack_attempted !== true
+      if (owed) {
+        try {
+          await deps.pending.update(key, {...entry, instant_ack_attempted: true})
+        } catch {
+          deps.log({...outFields, outcome: OUTCOMES.KV_LIMIT})
+          owed = false
+        }
+      }
+      if (owed) await legacyInstantAck(deps, out, 'channel', entry.instant_ack_attempted)
       await ack(deps, out, 'channel', unconnected)
       try {
         await deps.pending.delete(key)

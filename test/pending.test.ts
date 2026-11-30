@@ -19,13 +19,14 @@ async function seed(
   fake: ReturnType<typeof fakeDelivery>,
   ts: string,
   envelope: Envelope,
-  schedule: {attempts?: number; not_before?: string; deadline?: string} = {},
+  schedule: {attempts?: number; not_before?: string; deadline?: string; instant_ack_attempted?: boolean} = {},
 ): Promise<void> {
   const entry: PendingEntry = {
     envelope,
     attempts: schedule.attempts ?? 0,
     not_before: schedule.not_before ?? iso(NOW_MS - 60_000),
     deadline: schedule.deadline ?? iso(NOW_MS + HOUR),
+    instant_ack_attempted: schedule.instant_ack_attempted,
   }
   await fake.deps.pending.put(envelope.channel, ts, entry)
 }
@@ -144,7 +145,7 @@ describe('pending cron (AC-31)', () => {
     })
     await retryPending(fake.deps)
     const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
-    expect(texts).toContain('Sent to Root.')
+    expect(texts).not.toContain('Sent to Root.')
     expect(texts).toContain('Ember is not connected yet; sent to Root.')
     expect(fake.kv.calls.delete).toEqual([KEY(fallback.ts)])
   })
@@ -175,7 +176,7 @@ describe('pending cron (AC-31)', () => {
     expect(posts[0]?.body).toMatchObject({ws: 'root'})
     expect(fake.network.calls.find((call) => !call.url.includes('slack.com'))?.url).toBe('https://relay.test/root')
     const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
-    expect(texts).toContain('Sent to Root.')
+    expect(texts).not.toContain('Sent to Root.')
     expect(texts).toContain('Ember is not connected yet; sent to Root.')
     expect(fake.logs).toContainEqual({channel: 'C000TEST', ts: ember.ts, ws: 'root', outcome: 'delivered', status: 200})
     expect(fake.kv.calls.delete).toEqual([KEY(ember.ts)])
@@ -191,7 +192,7 @@ describe('pending cron (AC-31)', () => {
     expect(fake.kv.calls.delete).toHaveLength(0)
   })
 
-  test('a 2xx acks and deletes: eyes for a reply, the thread reply for a top-level message', async () => {
+  test('a 2xx acks and deletes: eyes for a reply, no further ack for a top-level message', async () => {
     const fake = fakeDelivery()
     restore = fake.restore
     const reply = relayEnvelope(
@@ -200,7 +201,7 @@ describe('pending cron (AC-31)', () => {
       'Fake Display',
     )
     await seed(fake, reply.ts, reply)
-    await seed(fake, TOP.ts, TOP)
+    await seed(fake, TOP.ts, TOP, {instant_ack_attempted: true})
 
     await retryPending(fake.deps)
 
@@ -210,8 +211,46 @@ describe('pending cron (AC-31)', () => {
       url: 'https://slack.com/api/reactions.add',
       body: {channel: 'C000TEST', timestamp: '1764092400.000200', name: 'eyes'},
     })
-    expect(slack.map((call) => call.body?.text)).toContain('Sent to Forge.')
+    const texts = slack.map((call) => call.body?.text)
+    expect(texts.some((text) => typeof text === 'string' && text.startsWith('Sent to '))).toBe(false)
+    expect(texts.some((text) => typeof text === 'string' && text.startsWith('Got it, routed to '))).toBe(false)
     expect(fake.kv.calls.delete.sort()).toEqual([KEY(reply.ts), KEY(TOP.ts)].sort())
+  })
+
+  test('a legacy entry stored before the instant ack gets it once, on the retry that succeeds (D1)', async () => {
+    const fake = fakeDelivery()
+    restore = fake.restore
+    // No instant_ack_attempted marker: this entry predates the instant ack and never got one.
+    await seed(fake, TOP.ts, TOP)
+
+    await retryPending(fake.deps)
+
+    const acks = slackCalls(fake.network.calls).filter(
+      (call) => typeof call.body?.text === 'string' && call.body.text.startsWith('Got it, routed to '),
+    )
+    expect(acks).toHaveLength(1)
+    expect(acks[0]?.body).toMatchObject({text: 'Got it, routed to Forge. It will answer here.', thread_ts: TOP.ts})
+    expect(fake.kv.calls.delete).toEqual([KEY(TOP.ts)])
+  })
+
+  test('a legacy ack is skipped when its marker cannot be persisted first (D1, no duplicate after a failed delete)', async () => {
+    const fake = fakeDelivery()
+    restore = fake.restore
+    await seed(fake, TOP.ts, TOP)
+    const failingUpdate = {
+      ...fake.deps.pending,
+      update: () => Promise.reject(new Error('fake KV put failure')),
+    }
+    fake.deps.pending = failingUpdate
+
+    await retryPending(fake.deps)
+
+    expect(relayPosts(fake.network.calls)).toHaveLength(1)
+    const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
+    expect(texts.some((text) => typeof text === 'string' && text.startsWith('Got it, routed to '))).toBe(false)
+    expect(fake.logs.filter((line) => line.outcome === 'kv_limit')).toHaveLength(1)
+    // The delivery itself is unaffected: the entry is deleted as usual.
+    expect(fake.kv.calls.delete).toEqual([KEY(TOP.ts)])
   })
 
   test('the cron never follows a redirect either: the 302 gives up at once', async () => {

@@ -65,7 +65,10 @@ async function notice(deps: DeliveryDeps, fields: LogFields, post: () => Promise
   }
 }
 
-/** The D1 ack, and the "not connected" note; both only after a 2xx (AC-32). */
+/**
+ * The D1 ack for a reply, and the "not connected" note; both only after a 2xx (AC-32). A top-level message is
+ * acked when it is routed (the instant ack in handle-slack-event), so a 2xx adds nothing for it.
+ */
 export async function ack(
   deps: DeliveryDeps,
   envelope: Envelope,
@@ -73,9 +76,7 @@ export async function ack(
   unconnected: Workstream | undefined,
 ): Promise<void> {
   const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
-  if (envelope.kind === 'top') {
-    await notice(deps, fields, () => deps.slack.postMessage(envelope.channel, NOTICES.ack(envelope.ws), envelope.ts))
-  } else {
+  if (envelope.kind !== 'top') {
     await notice(deps, fields, () => deps.slack.addReaction(envelope.channel, envelope.ts, 'eyes'))
   }
   if (unconnected !== undefined) {
@@ -113,6 +114,23 @@ export async function alertGiveUps(deps: DeliveryDeps, counts: ReadonlyMap<Works
   }
 }
 
+/**
+ * A pending entry stored before the instant ack existed owes it on the first successful retry; entries stored
+ * since carry the marker and are skipped, so a top-level message is never acked twice (D1).
+ */
+export async function legacyInstantAck(
+  deps: DeliveryDeps,
+  envelope: Envelope,
+  via: string,
+  attempted: boolean | undefined,
+): Promise<void> {
+  if (envelope.kind !== 'top' || attempted === true) return
+  const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
+  await notice(deps, fields, () =>
+    deps.slack.postMessage(envelope.channel, NOTICES.instantAck(envelope.ws), envelope.thread_ts),
+  )
+}
+
 /** The give-up notice; the caller deletes the pending entry and posts the alert. */
 export async function giveUp(deps: DeliveryDeps, envelope: Envelope, via?: string): Promise<void> {
   const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
@@ -141,6 +159,7 @@ async function holdAsPending(
       not_before: notBefore,
       deadline: inMs(deps, timing.pendingDeadlineMs),
       unconnected,
+      instant_ack_attempted: envelope.kind === 'top',
     })
   } catch {
     deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})

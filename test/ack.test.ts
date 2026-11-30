@@ -19,14 +19,13 @@ const slackText = (fake: ReturnType<typeof fakeDelivery>) =>
   slackCalls(fake.network.calls).map((call) => ({method: call.method, body: call.body}))
 
 describe('acks and notices (AC-32)', () => {
-  test('a delivered top-level message gets the exact D1 ack in its thread', async () => {
+  test('a delivered top-level message adds no ack: the instant ack already answered in the request path', async () => {
     const fake = fakeDelivery()
     restore = fake.restore
     await deliver(fake.deps, message(), FORGE_TOP)
-    expect(slackText(fake)).toContainEqual({
-      method: 'chat.postMessage',
-      body: {channel: 'C000TEST', text: 'Sent to Forge.', thread_ts: '1764092400.000100'},
-    })
+    const slack = slackText(fake)
+    expect(slack.some((call) => call.method === 'chat.postMessage')).toBe(false)
+    expect(slack.some((call) => call.method === 'reactions.add')).toBe(false)
   })
 
   test('a delivered reply gets the eyes reaction, not a thread reply', async () => {
@@ -47,7 +46,7 @@ describe('acks and notices (AC-32)', () => {
     const fallback: RouteDecision = {ws: 'root', kind: 'top', via: 'channel', unconnected: 'ember'}
     await deliver(fake.deps, message({text: 'ember: hi'}), fallback)
     const texts = slackText(fake).map((call) => call.body?.text)
-    expect(texts).toContain('Sent to Root.')
+    expect(texts).not.toContain('Sent to Root.')
     expect(texts).toContain('Ember is not connected yet; sent to Root.')
   })
 
@@ -75,23 +74,23 @@ describe('acks and notices (AC-32)', () => {
     restore = fake.restore
     // A 30 ms timeout stands in for the 3 s of the spec; the assertion is that the call gives up, not how long it took.
     fake.deps.slack = webApiClient('xoxb-fake', globalThis.fetch, 30)
-    expect(await deliver(fake.deps, message(), FORGE_TOP)).toBe('delivered')
+    expect(await deliver(fake.deps, REPLY, FORGE_REPLY)).toBe('delivered')
 
-    const attempts = slackCalls(fake.network.calls).filter((call) => call.method === 'chat.postMessage')
+    const attempts = slackCalls(fake.network.calls).filter((call) => call.method === 'reactions.add')
     expect(attempts).toHaveLength(1)
     expect(fake.logs).toContainEqual({
       channel: 'C000TEST',
-      ts: '1764092400.000100',
+      ts: '1764092400.000200',
       ws: 'forge',
-      via: 'prefix',
+      via: 'thread',
       outcome: 'delivered',
       status: 200,
     })
     expect(fake.logs).toContainEqual({
       channel: 'C000TEST',
-      ts: '1764092400.000100',
+      ts: '1764092400.000200',
       ws: 'forge',
-      via: 'prefix',
+      via: 'thread',
       outcome: 'failed',
     })
   })
@@ -104,8 +103,8 @@ describe('acks and notices (AC-32)', () => {
       },
     })
     restore = fake.restore
-    expect(await deliver(fake.deps, message(), FORGE_TOP)).toBe('delivered')
-    expect(slackCalls(fake.network.calls)).toHaveLength(2) // users.info, then one chat.postMessage attempt
+    expect(await deliver(fake.deps, REPLY, FORGE_REPLY)).toBe('delivered')
+    expect(slackCalls(fake.network.calls)).toHaveLength(2) // users.info, then one reactions.add attempt
     expect(fake.logs.map((line) => line.outcome)).toEqual(['failed', 'delivered', 'failed']) // users.info, relay, ack
   })
 })
