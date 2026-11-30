@@ -43,12 +43,14 @@ export function reserveCall(store: ReserveStore, nowMs: number): ReserveResult {
 }
 
 /**
- * One hourly give-up alert claim, atomic for the same reason as reserve (AC-31): true for the first caller of a UTC
- * hour, false for the rest. The KV marker next to the records stays as the spec-prescribed record of the alert.
+ * One hourly give-up alert claim, atomic for the same reason as reserve (AC-31). The hour is the object's own
+ * clock, never the caller's: a delayed caller claims the current hour like everyone else, so it can neither
+ * duplicate this hour's alert nor overwrite newer ownership with a stale hour.
  */
-export function claimAlertCall(store: ReserveStore, hour: string): boolean {
-  if (store.alertHour() === hour) return false
-  store.claimAlertHour(hour)
+export function claimAlertCall(store: ReserveStore, nowMs: number): boolean {
+  const {key} = hourOf(nowMs)
+  if (store.alertHour() === key) return false
+  store.claimAlertHour(key)
   return true
 }
 
@@ -112,7 +114,7 @@ export class RelayGate extends DurableObject<Env> {
     return reserveCall(this.store, nowMs)
   }
 
-  claimAlert(hour: string): boolean {
-    return claimAlertCall(this.store, hour)
+  claimAlert(nowMs: number): boolean {
+    return claimAlertCall(this.store, nowMs)
   }
 }

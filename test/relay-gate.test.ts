@@ -60,11 +60,11 @@ describe('RelayGate (AC-30)', () => {
 
   test('the hourly alert is claimed at most once per workstream per hour (AC-31)', async () => {
     const relayGate = gate()
-    const hour = new Date(NOW).toISOString().slice(0, 13)
-    const claims = await Promise.all(Array.from({length: 4}, () => relayGate.claimAlert(hour)))
+    const claims = await Promise.all(Array.from({length: 4}, () => relayGate.claimAlert(NOW)))
     expect(claims.filter(Boolean)).toHaveLength(1)
-    expect(relayGate.claimAlert(hour)).toBe(false)
-    const nextHour = new Date(NOW + HOUR).toISOString().slice(0, 13)
-    expect(relayGate.claimAlert(nextHour)).toBe(true)
+    // A delayed caller claims the current hour too: no duplicate, and no stale hour overwriting newer ownership.
+    expect(relayGate.claimAlert(NOW + 30_000)).toBe(false)
+    expect(relayGate.claimAlert(NOW + HOUR)).toBe(true)
+    expect(relayGate.claimAlert(NOW + HOUR)).toBe(false)
   })
 })

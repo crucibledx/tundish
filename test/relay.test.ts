@@ -143,7 +143,10 @@ describe('relay delivery (AC-28, AC-29)', () => {
     })
     restore = fake.restore
     expect(await deliver(fake.deps, message(), FORGE)).toBe('failed')
-    expect(relayPosts(fake.network.calls)).toHaveLength(1)
+    const posts = relayPosts(fake.network.calls)
+    expect(posts).toHaveLength(1)
+    // The assertion that matters: the call itself opts out of following, so evil.test is never contacted.
+    expect(posts[0]?.init?.redirect).toBe('manual')
     expect(fake.network.calls.some((call) => call.url.includes('evil.test'))).toBe(false)
     expect(fake.logs).toContainEqual({
       channel: 'C000TEST',

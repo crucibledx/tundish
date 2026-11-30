@@ -64,7 +64,7 @@ export function fakeDelivery(
   const stub = (ws: string) =>
     gate.namespace.get(gate.namespace.idFromName(ws)) as unknown as {
       reserve(now: number): Promise<{ok: true} | {ok: false; retry_at: string}>
-      claimAlert(hour: string): Promise<boolean>
+      claimAlert(nowMs: number): Promise<boolean>
     }
   const client: RelayGateClient = {
     reserve: (ws, nowMs) => stub(ws).reserve(nowMs),

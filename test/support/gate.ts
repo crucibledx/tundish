@@ -24,9 +24,9 @@ export function fakeGate(fail: {reserve?: boolean; claimAlert?: boolean; hang?: 
         if (fail.hang) return new Promise(() => {})
         return Promise.resolve(reserveCall(storeOf(id), nowMs))
       },
-      claimAlert: (hour: string): Promise<boolean> => {
+      claimAlert: (nowMs: number): Promise<boolean> => {
         if (fail.claimAlert) return Promise.reject(new Error('fake gate failure'))
-        return Promise.resolve(claimAlertCall(storeOf(id), hour))
+        return Promise.resolve(claimAlertCall(storeOf(id), nowMs))
       },
     }),
   }

@@ -214,6 +214,25 @@ describe('pending cron (AC-31)', () => {
     expect(fake.kv.calls.delete.sort()).toEqual([KEY(reply.ts), KEY(TOP.ts)].sort())
   })
 
+  test('the cron never follows a redirect either: the 302 gives up at once', async () => {
+    const fake = fakeDelivery({
+      fetch: (call) =>
+        call.url.includes('slack.com')
+          ? Response.json({ok: true})
+          : new Response('{}', {status: 302, headers: {Location: 'https://evil.test/login'}}),
+    })
+    restore = fake.restore
+    await seed(fake, TOP.ts, TOP)
+    await retryPending(fake.deps)
+    const posts = relayPosts(fake.network.calls)
+    expect(posts).toHaveLength(1)
+    expect(posts[0]?.init?.redirect).toBe('manual')
+    expect(fake.network.calls.some((call) => call.url.includes('evil.test'))).toBe(false)
+    expect(fake.kv.calls.delete).toEqual([KEY(TOP.ts)])
+    const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
+    expect(texts).toContain('Could not deliver this to Forge. The maintainers have been told.')
+  })
+
   test('a permanent response gives up at once with the notice and the alert', async () => {
     const fake = fakeDelivery({
       fetch: (call) => (call.url.includes('slack.com') ? Response.json({ok: true}) : new Response('{}', {status: 401})),

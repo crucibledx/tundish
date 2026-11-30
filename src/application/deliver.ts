@@ -98,7 +98,7 @@ export async function alertGiveUps(deps: DeliveryDeps, counts: ReadonlyMap<Works
   for (const [ws, count] of counts) {
     let claimed
     try {
-      claimed = await deps.gate.claimAlert(ws, hour)
+      claimed = await deps.gate.claimAlert(ws, deps.now())
     } catch {
       deps.log({channel: rootChannel, ws, outcome: OUTCOMES.KV_LIMIT})
       continue

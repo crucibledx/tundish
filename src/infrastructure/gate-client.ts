@@ -4,8 +4,8 @@ import type {ReserveResult} from './relay-gate'
 
 export type RelayGateClient = {
   reserve(ws: Workstream, nowMs: number): Promise<ReserveResult>
-  /** True for the first claim of the UTC hour; the per-workstream object makes it atomic (AC-31). */
-  claimAlert(ws: Workstream, hour: string): Promise<boolean>
+  /** True for the first claim of the current UTC hour; the per-workstream object makes it atomic (AC-31). */
+  claimAlert(ws: Workstream, nowMs: number): Promise<boolean>
 }
 
 /** Rejects with `cause` after `ms`; the underlying call is left to settle on its own. */
@@ -34,11 +34,11 @@ export function doRelayGate(namespace: DurableObjectNamespace, timeoutMs = 2_000
       }
       return withTimeout(stub.reserve(nowMs), timeoutMs, 'relay gate timed out')
     },
-    claimAlert: (ws, hour) => {
+    claimAlert: (ws, nowMs) => {
       const stub = namespace.get(namespace.idFromName(ws)) as unknown as {
-        claimAlert(h: string): Promise<boolean>
+        claimAlert(now: number): Promise<boolean>
       }
-      return withTimeout(stub.claimAlert(hour), timeoutMs, 'relay gate timed out')
+      return withTimeout(stub.claimAlert(nowMs), timeoutMs, 'relay gate timed out')
     },
   }
 }
