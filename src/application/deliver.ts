@@ -25,6 +25,8 @@ export type DeliveryTiming = {
   retryPendingMs: number
   /** A pending entry is given up this long after it was first stored (1 hour). */
   pendingDeadlineMs: number
+  /** After delivery, the worker waits at most this long for the best-effort inbox pickup copy (2 s). */
+  inboxTapBudgetMs: number
 }
 
 export const DEFAULT_TIMING: DeliveryTiming = {
@@ -33,6 +35,7 @@ export const DEFAULT_TIMING: DeliveryTiming = {
   deadlineMs: 20_000,
   retryPendingMs: 10 * 60_000,
   pendingDeadlineMs: 60 * 60_000,
+  inboxTapBudgetMs: 2_000,
 }
 
 export type DeliveryDeps = {
@@ -264,11 +267,15 @@ export async function deliver(
   }
   const userName = await deps.slack.userName(message.user, () => deps.log({...fields, outcome: OUTCOMES.FAILED}))
   const envelope = relayEnvelope(message, {ws: decision.ws, kind: decision.kind}, userName)
-  // The fast-lane inbox taps every routed envelope; a failed write is logged, never delivered late or twice.
-  try {
-    await deps.inbox.put(inboxId(deps.now(), envelope.channel, envelope.ts), envelope)
-  } catch {
-    deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
-  }
-  return deliverEnvelope(deps, envelope, decision.via, decision.unconnected, timing, eventId, deadlineAt)
+  // The fast-lane inbox taps every routed envelope. The write runs alongside delivery and gets its own
+  // small budget after it, so a stalled store can never delay the relay or eat the delivery deadline;
+  // a failed write is logged, never delivered late or twice.
+  const tap = deps.inbox
+    .put(inboxId(deps.now(), envelope.channel, envelope.ts), envelope)
+    .catch(() => deps.log({...fields, outcome: OUTCOMES.KV_LIMIT}))
+  const result = await deliverEnvelope(deps, envelope, decision.via, decision.unconnected, timing, eventId, deadlineAt)
+  // A plain timeout, not deps.sleep: the tap budget is not delivery deadline math, so tests must not
+  // see it in the recorded retry sleeps.
+  await Promise.race([tap, new Promise((resolve) => setTimeout(resolve, timing.inboxTapBudgetMs))])
+  return result
 }

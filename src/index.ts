@@ -12,7 +12,7 @@ import {loadConfig} from '@infrastructure/config'
 import type {Env} from '@infrastructure/env'
 import {doRelayGate} from '@infrastructure/gate-client'
 import {jsonResponse, readBody} from '@infrastructure/http'
-import {kvInboxStore} from '@infrastructure/inbox-store'
+import {doInboxStore} from '@infrastructure/inbox-store'
 import {logDecision, OUTCOMES} from '@infrastructure/logging'
 import {kvLedgerReader, kvMessageStore} from '@infrastructure/message-store'
 import {kvPendingStore} from '@infrastructure/pending-store'
@@ -20,6 +20,7 @@ import {createRouter} from '@infrastructure/router'
 import {webApiClient} from '@infrastructure/slack-client'
 import {kvThreadMap} from '@infrastructure/thread-map'
 
+export {InboxQueue} from '@infrastructure/inbox-queue'
 export {RelayGate} from '@infrastructure/relay-gate'
 
 const MAX_EVENT_BYTES = 256 * 1024
@@ -32,7 +33,7 @@ function deliveryDeps(env: Env, config: BridgeConfig): DeliveryDeps {
     config,
     kv: env.BRIDGE_KV,
     gate: doRelayGate(env.RELAY_GATE),
-    inbox: kvInboxStore(env.BRIDGE_KV),
+    inbox: doInboxStore(env.INBOX_QUEUE),
     pending: kvPendingStore(env.BRIDGE_KV),
     slack: webApiClient(config.slackBotToken),
     fetch: globalThis.fetch,
@@ -99,7 +100,7 @@ const fetch = createRouter<Env>({
           authorization: request.headers.get('Authorization'),
           since: new URL(request.url).searchParams.get('since'),
         },
-        {config: loadConfig(env), inbox: kvInboxStore(env.BRIDGE_KV)},
+        {config: loadConfig(env), inbox: doInboxStore(env.INBOX_QUEUE)},
       ).then((result) => jsonResponse(result.status, result.body)),
   },
   '/inbox/ack': {
@@ -108,7 +109,7 @@ const fetch = createRouter<Env>({
       const result = await ackInbox(
         body === undefined ? undefined : decoder.decode(body),
         request.headers.get('Authorization'),
-        {config: loadConfig(env), inbox: kvInboxStore(env.BRIDGE_KV)},
+        {config: loadConfig(env), inbox: doInboxStore(env.INBOX_QUEUE)},
       )
       return jsonResponse(result.status, result.body)
     },

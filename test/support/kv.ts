@@ -1,10 +1,5 @@
-import {INBOX_PREFIX} from '@infrastructure/inbox-store'
-
 export type KvPut = {key: string; value: string; options?: KVNamespacePutOptions}
 export type KvCalls = {get: string[]; put: KvPut[]; list: unknown[]; delete: string[]}
-
-/** The record and thread-claim puts, without the fast-lane inbox entry deliver() writes on every delivery. */
-export const recordPuts = (calls: KvPut[]) => calls.filter((put) => !put.key.startsWith(INBOX_PREFIX))
 
 /** In-memory KV that records every call; `fail` makes that operation throw like an exhausted daily limit. */
 export function fakeKv(fail: {get?: boolean; put?: boolean; list?: boolean} = {}, pageSize = 1000) {

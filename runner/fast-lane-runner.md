@@ -8,9 +8,13 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
 ## What it needs
 
 - macOS with the system `python3` (3.9+; stdlib only, nothing to install for Python itself).
-- GNU `timeout` (coreutils) at `~/.local/opt/coreutils-9.12/bin/timeout` to bound every run at 300 s.
-  `brew install coreutils` provides it; without it the runner refuses to start (an unbounded droid could
-  hold both run slots forever). `FAST_LANE_TIMEOUT_CMD` points at a different GNU timeout if needed.
+- GNU `timeout` (coreutils) to bound every run at 300 s: TERM at the limit, KILL 10 s later. The runner
+  resolves it in this order: `FAST_LANE_TIMEOUT_CMD` when set (empty disables the wrapper, a test hook),
+  then `gtimeout` and `timeout` on PATH (`brew install coreutils` installs `gtimeout`), then
+  `~/.local/opt/coreutils-9.12/bin/timeout`. With none found it refuses to start (an unbounded droid could
+  hold both run slots forever). The KILL is a process-group kill, so a run that ignores TERM still dies
+  within the grace; such a run can surface in `runs.jsonl` as `timeout` with the timeout wrapper itself
+  dying by signal, which is expected.
 - `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
   Slack connector configured (the reply is posted through it).
 - `~/.workstream/bridge.json` with all four fields:
@@ -45,7 +49,11 @@ State lives in `~/.workstream/fast-lane/`:
 
 - `STOP` — `touch ~/.workstream/fast-lane/STOP` idles the runner (kill switch); remove it to resume.
 - `cursor` — last acked inbox id; delete it to re-read the whole inbox (entries expire after one hour).
-- `active/` — one directory per running `droid exec`, at most two at a time.
+- `active/` — one directory per running `droid exec`, at most two at a time. After a crash or
+  replacement, the runner adopts the survivors it finds here (a live pid in `active/<id>/pid` counts
+  toward the slots) and removes the slots whose runs are gone.
+- `handled/` — one marker per envelope (`{pid, state}`), so a redelivery is acked without re-running and
+  a crash between spawn and ack never re-runs the message; markers are swept after two days.
 - `runs.jsonl` — one line per run: `wait_s` (Slack message to run start, the latency we care about),
   `outcome` (`done`, `timeout`, `failed:<rc>`), `duration_s`.
 - `exec.log` — droid output per run; `runner.log` — the runner's own stdout via the LaunchAgent.

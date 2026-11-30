@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -34,11 +35,9 @@ BRIDGE_JSON = Path(os.environ.get('FAST_LANE_BRIDGE_JSON', os.path.expanduser('~
 POLL_S = float(os.environ.get('FAST_LANE_POLL_S', '15'))
 SLOTS = int(os.environ.get('FAST_LANE_SLOTS', '2'))
 HTTP_S = float(os.environ.get('FAST_LANE_HTTP_S', '10'))
-# GNU timeout (coreutils) bounds every run at 300 s; an explicit empty value disables the bound (test hook).
-TIMEOUT_CMD = os.environ.get(
-    'FAST_LANE_TIMEOUT_CMD', os.path.expanduser('~/.local/opt/coreutils-9.12/bin/timeout')
-)
 TIMEOUT_S = os.environ.get('FAST_LANE_TIMEOUT_S', '300')
+# Grace between the TERM at TIMEOUT_S and the KILL; GNU timeout measures --kill-after from the TERM.
+KILL_AFTER_S = os.environ.get('FAST_LANE_KILL_AFTER_S', '10')
 DROID_CMD = os.environ.get('FAST_LANE_DROID_CMD', 'droid exec --cwd ~/crucible-agents --auto low')
 TMP_DIR = Path(os.environ.get('FAST_LANE_TMP_DIR', '/tmp'))
 # Handled markers outlive the inbox TTL (1 h) by a wide margin; older ones are dropped at startup.
@@ -215,12 +214,59 @@ def write_envelope(envelope: dict) -> Path:
     return path
 
 
-def droid_command(prompt: str) -> list[str]:
+def resolve_timeout() -> Optional[str]:
+    """The GNU timeout that bounds every run. Homebrew coreutils installs it as gtimeout on PATH; an
+    explicit FAST_LANE_TIMEOUT_CMD wins, and an explicitly empty one disables the bound (test hook)."""
+    if 'FAST_LANE_TIMEOUT_CMD' in os.environ:
+        return os.environ['FAST_LANE_TIMEOUT_CMD'] or None
+    for candidate in (
+        shutil.which('gtimeout'),
+        shutil.which('timeout'),
+        os.path.expanduser('~/.local/opt/coreutils-9.12/bin/timeout'),
+    ):
+        if candidate and Path(candidate).exists():
+            return candidate
+    return None
+
+
+TIMEOUT_CMD = resolve_timeout()
+
+
+def droid_command(prompt: str, timeout_cmd: Optional[str] = TIMEOUT_CMD) -> list[str]:
     # expanduser per token: shlex.split leaves "~/" literal, and Popen runs no shell to expand it.
     cmd = [os.path.expanduser(token) for token in shlex.split(DROID_CMD)] + [prompt]
-    if TIMEOUT_CMD:
-        return [TIMEOUT_CMD, f'--kill-after={int(TIMEOUT_S) + 10}s', TIMEOUT_S, *cmd]
+    if timeout_cmd:
+        return [timeout_cmd, f'--kill-after={KILL_AFTER_S}s', TIMEOUT_S, *cmd]
     return cmd
+
+
+def droid_executable() -> str:
+    """The real executable a run would start, checked before Popen: with the timeout wrapper, Popen
+    succeeds even when droid is missing, and the run would be acked without ever starting."""
+    exe = os.path.expanduser(shlex.split(DROID_CMD)[0])
+    if os.sep in exe:
+        if os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+    else:
+        found = shutil.which(exe)
+        if found:
+            return found
+    raise OSError(f'droid executable not found or not executable: {exe}')
+
+
+class StopRequested(Exception):
+    """The STOP file appeared while a run waited for a slot; the staged envelope must not spawn."""
+
+
+class AdoptedProc:
+    """A run started by a previous runner process and still alive; counted toward the slots so a
+    restart never exceeds SLOTS concurrent droids. Its exit code is unknown; exit is observed by pid."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def poll(self) -> Optional[int]:
+        return None if pid_alive(self.pid) else 0
 
 
 class Runs:
@@ -228,13 +274,38 @@ class Runs:
 
     def __init__(self) -> None:
         self.children: dict = {}
+        # Adopt the survivors of a crashed or replaced runner: their slot directories and pid files
+        # are still here, and their markers say "started".
+        for slot in sorted(ACTIVE.iterdir()):
+            try:
+                pid = int((slot / 'pid').read_text().strip())
+            except (OSError, ValueError):
+                pid = 0
+            if not pid_alive(pid):
+                for child in slot.iterdir():
+                    child.unlink()
+                slot.rmdir()
+                continue
+            parts = slot.name.split(':')
+            marker_key = f'{parts[1]}-{parts[2]}' if len(parts) == 3 else slot.name
+            self.children[AdoptedProc(pid)] = (slot.name, marker_key, time.monotonic(), 0.0)
+            log(f'adopted run {slot.name} (pid {pid})')
 
-    def _reap(self) -> None:
+    def reap(self) -> None:
         for proc, (inbox_id, marker_key, started, wait_s) in list(self.children.items()):
             rc = proc.poll()
             if rc is None:
                 continue
-            outcome = 'done' if rc == 0 else 'timeout' if rc in (124, 137) else f'failed:{rc}'
+            if isinstance(proc, AdoptedProc):
+                outcome = 'adopted:exit'
+            elif rc == 0:
+                outcome = 'done'
+            elif rc in (124, 137, -9, -15):
+                # timeout fired: 124 when TERM sufficed, 137 when KILL followed the grace, and a
+                # signal rc when the group kill takes timeout itself down with the run's tree.
+                outcome = 'timeout'
+            else:
+                outcome = f'failed:{rc}'
             record_run(inbox_id, wait_s, outcome, time.monotonic() - started)
             log(f'run {inbox_id} {outcome} after {time.monotonic() - started:.1f}s')
             marker = read_marker(marker_key)
@@ -249,12 +320,19 @@ class Runs:
 
     def wait_for_slot(self) -> None:
         while len(self.children) >= SLOTS:
-            self._reap()
+            if STOP.exists():
+                raise StopRequested
+            self.reap()
             if len(self.children) >= SLOTS:
                 time.sleep(0.2)
 
     def start(self, inbox_id: str, envelope: dict, envelope_file: Path, exec_log, channel: str) -> None:
         self.wait_for_slot()
+        if STOP.exists():
+            raise StopRequested
+        # Fails before Popen: with the timeout wrapper a missing droid would spawn fine and exit
+        # 127 only after the entry was acked, losing it.
+        droid_executable()
         wait_s = time.time() - float(envelope['ts'])
         slot = ACTIVE / inbox_id
         # The id grammar was validated, but the slot must provably stay directly under active/.
@@ -282,10 +360,11 @@ class Runs:
         log(f'run {inbox_id} started (pid {proc.pid}, waited {wait_s:.1f}s)')
 
     def drain(self) -> None:
-        while self.children:
-            self._reap()
-            if self.children:
-                time.sleep(0.2)
+        # Adopted runs are not our children: their exit can be observed, never waited on, so only
+        # the runs this process started keep --once alive.
+        while any(not isinstance(proc, AdoptedProc) for proc in self.children):
+            self.reap()
+            time.sleep(0.2)
 
 
 def ack(bridge: Bridge, inbox_id: str) -> bool:
@@ -331,7 +410,13 @@ def poll_once(bridge: Bridge, runs: Runs) -> None:
             try:
                 envelope_file = write_envelope(envelope)
                 runs.start(inbox_id, envelope, envelope_file, exec_log, bridge.channel)
+            except StopRequested:
+                envelope_file.unlink(missing_ok=True)
+                log('STOP file present; the staged envelope stays in the inbox')
+                break
             except OSError as exc:
+                # No run is live: nothing may claim this envelope later, so the file goes too.
+                envelope_file.unlink(missing_ok=True)
                 log(f'could not start droid for {inbox_id}: {exc}; the entry stays in the inbox')
                 break
             # Ack only once the run is live: a crash before this leaves the entry for redelivery,
@@ -347,13 +432,16 @@ def main() -> None:
     ACTIVE.mkdir(parents=True, exist_ok=True)
     HANDLED.mkdir(parents=True, exist_ok=True)
     clean_handled()
-    if not TIMEOUT_CMD:
+    if 'FAST_LANE_TIMEOUT_CMD' in os.environ and not os.environ['FAST_LANE_TIMEOUT_CMD']:
         log('warning: FAST_LANE_TIMEOUT_CMD is empty; runs are unbounded (test hook)')
-    elif not Path(TIMEOUT_CMD).exists():
+    elif TIMEOUT_CMD is None:
         log(
-            f'error: {TIMEOUT_CMD} not found; install coreutils (see runner/fast-lane-runner.md) '
-            'or point FAST_LANE_TIMEOUT_CMD at a GNU timeout'
+            'error: no GNU timeout found; install coreutils (gtimeout lands on PATH, see '
+            'runner/fast-lane-runner.md) or point FAST_LANE_TIMEOUT_CMD at one'
         )
+        sys.exit(1)
+    elif not Path(TIMEOUT_CMD).exists():
+        log(f'error: {TIMEOUT_CMD} not found; point FAST_LANE_TIMEOUT_CMD at a GNU timeout')
         sys.exit(1)
     bridge = load_bridge()
     once = '--once' in sys.argv
@@ -363,6 +451,9 @@ def main() -> None:
     )
     runs = Runs()
     while True:
+        # Reap every iteration, STOP included: finished runs must reach runs.jsonl even in quiet
+        # traffic, and adopted runs only exit the ledger here.
+        runs.reap()
         if STOP.exists():
             if once:
                 return

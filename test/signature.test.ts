@@ -2,7 +2,7 @@ import {afterEach, beforeEach, describe, expect, type Mock, setSystemTime, spyOn
 
 import {fakeEnv, trackingCtx} from './support/env'
 import {okFetch, stubFetch} from './support/fetch'
-import {fakeKv, recordPuts} from './support/kv'
+import {fakeKv} from './support/kv'
 import {messagePayload, NOW_SECONDS, postEvent, slackRequest, slackSignature} from './support/slack'
 
 let logSpy: Mock<typeof console.log>
@@ -46,8 +46,8 @@ async function expectAccepted(req: Request) {
   expect((await postEvent(req, fakeEnv({}, {BRIDGE_KV: kv.kv}), track.ctx)).status).toBe(200)
   await track.drain()
   network.restore()
-  // The record, plus the thread claim a top-level message writes (AC-24); the fast-lane inbox entry is separate.
-  expect(recordPuts(kv.calls.put)).toHaveLength(2)
+  // The record, plus the thread claim a top-level message writes (AC-24); a 2xx relay adds no KV writes.
+  expect(kv.calls.put).toHaveLength(2)
 }
 
 describe('POST /slack/events signature (AC-11)', () => {

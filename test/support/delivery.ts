@@ -78,7 +78,6 @@ export function fakeDelivery(
     put: async (id, envelope) => {
       inboxEntries.push({id, envelope})
     },
-    latest: async () => inboxEntries.at(-1)?.id ?? null,
     list: async (since) => inboxEntries.filter((entry) => since === undefined || entry.id > since),
     delete: async (id) => {
       const index = inboxEntries.findIndex((entry) => entry.id === id)

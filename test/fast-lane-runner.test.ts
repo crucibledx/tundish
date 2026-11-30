@@ -1,5 +1,5 @@
 import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
-import {tmpdir} from 'node:os'
+import {homedir, tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, describe, expect, test} from 'bun:test'
 
@@ -314,5 +314,128 @@ describe('fast-lane runner', () => {
 
     const plist = readFileSync(join(import.meta.dir, '..', 'runner', 'com.crucible.fast-lane-runner.plist'), 'utf8')
     expect(plist).toContain('<key>PATH</key>')
+  })
+
+  const TIMEOUT_BIN = [
+    '/usr/bin/timeout',
+    `${homedir()}/.local/opt/coreutils-9.12/bin/timeout`,
+    '/opt/homebrew/bin/gtimeout',
+  ].find((candidate) => existsSync(candidate))
+
+  test.skipIf(TIMEOUT_BIN === undefined)(
+    'a missing droid is caught before the spawn even with the timeout wrapper enabled',
+    async () => {
+      const {env} = setup([entry(1764092400000, NAZAR)], {
+        FAST_LANE_TIMEOUT_CMD: TIMEOUT_BIN as string,
+        FAST_LANE_DROID_CMD: '/nonexistent/droid-binary',
+      })
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('could not start droid')
+      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+      expect(existsSync(join(env.FAST_LANE_STATE_DIR as string, 'cursor'))).toBe(false)
+      expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
+    },
+  )
+
+  test.skipIf(TIMEOUT_BIN === undefined)('a run that ignores TERM is killed within the grace', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)], {
+      FAST_LANE_TIMEOUT_CMD: TIMEOUT_BIN as string,
+      FAST_LANE_TIMEOUT_S: '1',
+      FAST_LANE_KILL_AFTER_S: '1',
+    })
+    const stubborn = join(dir, 'stubborn.py')
+    writeFileSync(stubborn, 'import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n')
+    env.FAST_LANE_DROID_CMD = `/usr/bin/python3 ${stubborn}`
+    await runOnce(env)
+
+    const runs = readFileSync(join(state, 'runs.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    // TERM at 1 s, KILL after a 1 s grace: far under the 31 s an unbound run would take.
+    expect(runs.map((run) => run.outcome)).toEqual(['timeout'])
+    expect(runs[0]?.duration_s).toBeLessThan(10)
+  })
+
+  test('a restart adopts surviving runs and never exceeds the slots', async () => {
+    const entries = [entry(1764092400000, NAZAR), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
+    const {env, droidState} = setup(entries)
+    // A survivor of a previous runner: a live pid (this test process) holding one of the two slots.
+    const survivor = join(
+      env.FAST_LANE_STATE_DIR as string,
+      'active',
+      '1764092399000:C000TESTFASTLANE:1764092399.000100',
+    )
+    mkdirSync(survivor, {recursive: true})
+    writeFileSync(join(survivor, 'pid'), String(process.pid))
+
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('adopted run')
+    const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
+    // All three run, but the adopted survivor holds one slot: never two new runs at once.
+    expect(counter.runs).toBe(3)
+    expect(counter.max).toBe(1)
+  })
+
+  test('STOP interrupts a wait for a run slot: the staged entry never spawns', async () => {
+    const entries = [entry(1764092400000, NAZAR), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
+    const {env, state, droidState} = setup(entries, {FAST_LANE_SLOTS: '1', FAKE_DROID_SLEEP: '1.5'})
+    const pending = runOnceRaw(env)
+    const markerPath = join(state, 'handled', `${CHANNEL}-${entries[0]?.envelope.ts}`)
+    for (let waited = 0; waited < 100 && !existsSync(markerPath); waited += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    writeFileSync(join(state, 'STOP'), '')
+    const {exitCode} = await pending
+
+    expect(exitCode).toBe(0)
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+  })
+
+  test('gtimeout on PATH is resolved when no explicit timeout command is set', async () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'fast-lane-bin-'))
+    const gtimeout = join(binDir, 'gtimeout')
+    writeFileSync(gtimeout, '#!/bin/sh\nexec "$@"\n', {mode: 0o755})
+    const script = [
+      'import importlib.util',
+      `spec = importlib.util.spec_from_file_location('flr', ${JSON.stringify(RUNNER)})`,
+      'm = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(m)',
+      'print(m.resolve_timeout())',
+    ].join('\n')
+    const env: Record<string, string | undefined> = {
+      PATH: `${binDir}:/usr/bin:/bin`,
+      HOME: process.env.HOME,
+    }
+    const proc = Bun.spawn(['/usr/bin/python3', '-c', script], {env, stdout: 'pipe', stderr: 'pipe'})
+    const [stdout, , exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    expect(exitCode).toBe(0)
+    expect(stdout.trim()).toBe(gtimeout)
+  })
+
+  test('finished runs are reaped during ordinary polling, not only when slots are full', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)], {FAST_LANE_POLL_S: '0.2'})
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    const proc = Bun.spawn(['/usr/bin/python3', RUNNER], {env, stdout: 'pipe', stderr: 'pipe'})
+    try {
+      const markerPath = join(state, 'handled', `${CHANNEL}-1764092400.000100`)
+      let done = false
+      for (let waited = 0; waited < 200 && !done; waited += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        done = existsSync(markerPath) && readFileSync(markerPath, 'utf8').includes('"done"')
+      }
+      expect(done).toBe(true)
+    } finally {
+      proc.kill()
+      await proc.exited
+    }
+    expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('"done"')
   })
 })

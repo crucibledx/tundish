@@ -2,20 +2,14 @@ import {describe, expect, test} from 'bun:test'
 
 import {relayEnvelope} from '@domain/envelope'
 import type {RouteDecision} from '@domain/route'
-import {deliver} from '@application/deliver'
-import {
-  INBOX_LATEST_KEY,
-  INBOX_PREFIX,
-  INBOX_TTL_SECONDS,
-  inboxId,
-  kvInboxStore,
-  validInboxId,
-} from '@infrastructure/inbox-store'
+import {DEFAULT_TIMING, deliver} from '@application/deliver'
+import {putCall} from '@infrastructure/inbox-queue'
+import {INBOX_TTL_SECONDS, inboxId, validInboxId} from '@infrastructure/inbox-store'
 
 import worker from '../src/index'
 import {fakeDelivery, message, NOW_MS} from './support/delivery'
 import {FAKE_SECRETS, fakeCtx, fakeEnv} from './support/env'
-import {fakeKv} from './support/kv'
+import {fakeInboxQueue} from './support/inbox'
 
 const TOKEN = FAKE_SECRETS.BRIDGE_TOKEN
 const TS = '1764092400.000100'
@@ -44,7 +38,7 @@ const ack = (env: Parameters<typeof worker.fetch>[1], body: unknown, authorizati
 
 describe('/inbox', () => {
   test('no or wrong token → 401, on both routes', async () => {
-    const env = fakeEnv({}, {BRIDGE_KV: fakeKv().kv})
+    const env = fakeEnv()
     expect((await get(env, null, 'Bearer wrong')).status).toBe(401)
     expect((await get(env, null)).status).toBe(200) // control: the right token passes
     expect((await ack(env, {id: id(NOW_MS)}, 'Bearer wrong')).status).toBe(401)
@@ -66,15 +60,14 @@ describe('/inbox', () => {
     expect((await ack(env, {id: id(NOW_MS)})).status).toBe(503)
   })
 
-  test('entries come oldest first, since filters strictly, and the write carries the 1-hour TTL', async () => {
-    const kv = fakeKv()
-    const store = kvInboxStore(kv.kv)
+  test('entries come oldest first and since filters strictly', async () => {
+    const queue = fakeInboxQueue()
     const [id1, id2, id3] = [id(NOW_MS), id(NOW_MS + 1_000), id(NOW_MS + 2_000, '1764092400.000200')]
     // Inserted out of order on purpose: the read order must be the id order, not the write order.
-    await store.put(id2, envelope('second'))
-    await store.put(id1, envelope('first'))
-    await store.put(id3, envelope('third'))
-    const env = fakeEnv({}, {BRIDGE_KV: kv.kv})
+    putCall(queue.rows, id2, JSON.stringify(envelope('second')), NOW_MS)
+    putCall(queue.rows, id1, JSON.stringify(envelope('first')), NOW_MS)
+    putCall(queue.rows, id3, JSON.stringify(envelope('third')), NOW_MS)
+    const env = fakeEnv({}, {INBOX_QUEUE: queue.namespace})
 
     type Page = {entries: {id: string; envelope: {text: string}}[]}
     const all = (await (await get(env, null)).json()) as Page
@@ -84,71 +77,24 @@ describe('/inbox', () => {
     const after = (await (await get(env, id1)).json()) as Page
     expect(after.entries.map((entry) => entry.id)).toEqual([id2, id3])
 
-    // Caught up at id3: the latest pointer answers without a KV list (the free plan caps lists at 1,000/day).
-    const listsBefore = kv.calls.list.length
     const none = (await (await get(env, id3)).json()) as Page
     expect(none.entries).toEqual([])
-    expect(kv.calls.list).toHaveLength(listsBefore)
-
-    // Pointer first, then the entry: a failed pointer write can never strand a written entry.
-    expect(kv.calls.put.map((put) => put.key)).toEqual([
-      INBOX_LATEST_KEY,
-      INBOX_PREFIX + id2,
-      INBOX_LATEST_KEY,
-      INBOX_PREFIX + id1,
-      INBOX_LATEST_KEY,
-      INBOX_PREFIX + id3,
-    ])
-    expect(kv.calls.put.every((put) => put.options?.expirationTtl === INBOX_TTL_SECONDS)).toBe(true)
   })
 
-  test('the inbox id grammar accepts every timestamp shape the Slack schema accepts', () => {
-    for (const ts of ['1.5', '1764092400.000100', '9999999999.999999999', '42.1']) {
-      expect(validInboxId(inboxId(NOW_MS, 'C000TEST', ts))).toBe(true)
-    }
-    for (const bad of ['1764092400.000100', 'not-an-id', `${NOW_MS}:C000TEST:1764092400.000100:extra`]) {
-      expect(validInboxId(bad)).toBe(false)
-    }
+  test('a redelivery overwrites its entry; entries older than an hour are swept', async () => {
+    const queue = fakeInboxQueue()
+    putCall(queue.rows, id(NOW_MS), JSON.stringify(envelope('first')), NOW_MS)
+    putCall(queue.rows, id(NOW_MS), JSON.stringify(envelope('re-delivered')), NOW_MS)
+    putCall(queue.rows, id(NOW_MS - INBOX_TTL_SECONDS * 1000 - 1_000), JSON.stringify(envelope('stale')), NOW_MS)
+    const env = fakeEnv({}, {INBOX_QUEUE: queue.namespace})
+
+    const all = (await (await get(env, null)).json()) as {entries: {id: string; envelope: {text: string}}[]}
+    expect(all.entries).toHaveLength(1)
+    expect(all.entries[0]?.envelope.text).toBe('re-delivered')
   })
 
-  test('a failed pointer write strands nothing: no entry is written at all', async () => {
-    const kv = fakeKv()
-    const failingPointer = {
-      ...kv.kv,
-      put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
-        if (key === INBOX_LATEST_KEY) throw new Error('fake KV put failure')
-        return kv.kv.put(key, value, options)
-      },
-    } as KVNamespace
-    const store = kvInboxStore(failingPointer)
-    await expect(store.put(id(NOW_MS), envelope())).rejects.toThrow('fake KV put failure')
-    expect(await kv.kv.get(INBOX_PREFIX + id(NOW_MS))).toBeNull()
-    expect(await kv.kv.get(INBOX_LATEST_KEY)).toBeNull()
-  })
-
-  test('a failed entry write leaves only the pointer: the next behind poll pays a list and stays correct', async () => {
-    const kv = fakeKv()
-    const failingEntry = {
-      ...kv.kv,
-      put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
-        if (key !== INBOX_LATEST_KEY) throw new Error('fake KV put failure')
-        return kv.kv.put(key, value, options)
-      },
-    } as KVNamespace
-    await expect(kvInboxStore(failingEntry).put(id(NOW_MS), envelope())).rejects.toThrow('fake KV put failure')
-    expect(await kv.kv.get(INBOX_LATEST_KEY)).toBe(id(NOW_MS))
-
-    // A poller behind the pointer takes the list path (its cost), and the missing entry is simply absent.
-    const env = fakeEnv({}, {BRIDGE_KV: kv.kv})
-    const response = await get(env, id(NOW_MS - 1_000))
-    expect(response.status).toBe(200)
-    expect(((await response.json()) as {entries: unknown[]}).entries).toEqual([])
-    expect(kv.calls.list).toHaveLength(1)
-  })
-
-  test('a KV list failure → 500 list_failed, never a partial batch', async () => {
-    const kv = fakeKv({list: true})
-    const response = await get(fakeEnv({}, {BRIDGE_KV: kv.kv}), null)
+  test('a store failure → 500 list_failed, never a partial batch', async () => {
+    const response = await get(fakeEnv({}, {INBOX_QUEUE: fakeInboxQueue({list: true}).namespace}), null)
     expect(response.status).toBe(500)
     expect(await response.json()).toEqual({ok: false, error: 'list_failed'})
   })
@@ -162,13 +108,11 @@ describe('/inbox', () => {
   })
 
   test('ack deletes the entry; an unknown or expired id is still a 200', async () => {
-    const kv = fakeKv()
-    const store = kvInboxStore(kv.kv)
-    await store.put(id(NOW_MS), envelope())
-    const env = fakeEnv({}, {BRIDGE_KV: kv.kv})
+    const queue = fakeInboxQueue()
+    putCall(queue.rows, id(NOW_MS), JSON.stringify(envelope()), NOW_MS)
+    const env = fakeEnv({}, {INBOX_QUEUE: queue.namespace})
 
     expect((await ack(env, {id: id(NOW_MS)})).status).toBe(200)
-    expect(kv.calls.delete).toEqual([INBOX_PREFIX + id(NOW_MS)])
     const rest = (await (await get(env, null)).json()) as {entries: unknown[]}
     expect(rest.entries).toEqual([])
     expect((await ack(env, {id: id(NOW_MS)})).status).toBe(200)
@@ -183,12 +127,19 @@ describe('/inbox', () => {
     }
   })
 
-  test('a KV delete failure → 500 delete_failed, so the runner retries the ack', async () => {
-    const kv = fakeKv()
-    const failing = {...kv.kv, delete: () => Promise.reject(new Error('fake KV delete failure'))}
-    const response = await ack(fakeEnv({}, {BRIDGE_KV: failing as never}), {id: id(NOW_MS)})
+  test('a store failure on ack → 500 delete_failed, so the runner retries the ack', async () => {
+    const response = await ack(fakeEnv({}, {INBOX_QUEUE: fakeInboxQueue({ack: true}).namespace}), {id: id(NOW_MS)})
     expect(response.status).toBe(500)
     expect(await response.json()).toEqual({ok: false, error: 'delete_failed'})
+  })
+
+  test('the inbox id grammar accepts every timestamp shape the Slack schema accepts', () => {
+    for (const ts of ['1.5', '1764092400.000100', '9999999999.999999999', '42.1']) {
+      expect(validInboxId(inboxId(NOW_MS, 'C000TEST', ts))).toBe(true)
+    }
+    for (const bad of ['1764092400.000100', 'not-an-id', `${NOW_MS}:C000TEST:1764092400.000100:extra`]) {
+      expect(validInboxId(bad)).toBe(false)
+    }
   })
 })
 
@@ -209,14 +160,31 @@ describe('the delivery tap', () => {
     const fake = fakeDelivery()
     try {
       fake.deps.inbox = {
-        put: () => Promise.reject(new Error('fake KV put failure')),
-        latest: () => Promise.resolve(null),
+        put: () => Promise.reject(new Error('fake inbox failure')),
         list: () => Promise.resolve([]),
         delete: () => Promise.resolve(),
       }
       expect(await deliver(fake.deps, message(), FORGE_TOP)).toBe('delivered')
       expect(fake.logs.filter((line) => line.outcome === 'kv_limit')).toHaveLength(1)
       expect(fake.logs.filter((line) => line.outcome === 'delivered')).toHaveLength(1)
+    } finally {
+      fake.restore()
+    }
+  })
+
+  test('a stalled inbox write cannot delay delivery: the tap has its own small budget', async () => {
+    const fake = fakeDelivery()
+    try {
+      fake.deps.inbox = {
+        put: () => new Promise(() => {}),
+        list: () => Promise.resolve([]),
+        delete: () => Promise.resolve(),
+      }
+      // A deliver that returns while the store never settles proves the relay never waited on it;
+      // the short test budget stands in for the 2 s default.
+      expect(await deliver(fake.deps, message(), FORGE_TOP, undefined, {...DEFAULT_TIMING, inboxTapBudgetMs: 50})).toBe(
+        'delivered',
+      )
     } finally {
       fake.restore()
     }

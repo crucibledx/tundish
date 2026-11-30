@@ -4,7 +4,7 @@ import worker from '../src/index'
 import {clearUserNameCache} from '../src/infrastructure/slack-client'
 import {FAKE_SECRETS, fakeCtx, fakeEnv, trackingCtx} from './support/env'
 import {okFetch, relayPosts, stubFetch} from './support/fetch'
-import {fakeKv, recordPuts} from './support/kv'
+import {fakeKv} from './support/kv'
 import {messagePayload, NOW_SECONDS, postEvent, slackRequest} from './support/slack'
 
 const MAX_BYTES = 256 * 1024
@@ -75,7 +75,7 @@ describe('POST /slack/events', () => {
       const kv = fakeKv()
       const response = await send(paddedPayload(MAX_BYTES), kv)
       expect(response.status).toBe(200)
-      expect(recordPuts(kv.calls.put)).toHaveLength(2)
+      expect(kv.calls.put).toHaveLength(2)
     })
 
     test('a signed body one byte over 256 KB → 413', async () => {
@@ -145,7 +145,7 @@ describe('POST /slack/events', () => {
     test.each(accepted)('%s is recorded', async (_name, event, writes) => {
       const kv = fakeKv()
       expect((await send(messagePayload(event), kv)).status).toBe(200)
-      expect(recordPuts(kv.calls.put)).toHaveLength(writes)
+      expect(kv.calls.put).toHaveLength(writes)
       expect(kv.calls.put[0]?.key.startsWith('msg:')).toBe(true)
       expect(logged().map((line) => line.outcome)).toEqual(['recorded', 'delivered'])
     })
@@ -162,7 +162,7 @@ describe('POST /slack/events', () => {
       expect((await postEvent(first, env, track.ctx)).status).toBe(200)
       expect((await postEvent(retry, env, track.ctx)).status).toBe(200)
       await track.drain()
-      expect(recordPuts(kv.calls.put)).toHaveLength(2)
+      expect(kv.calls.put).toHaveLength(2)
       expect(logged()).toEqual([
         {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
         DELIVERED,
@@ -176,7 +176,7 @@ describe('POST /slack/events', () => {
       const kv = fakeKv()
       await send(messagePayload(), kv)
       await send(messagePayload({}, {event_id: 'Ev000TEST2'}), kv)
-      expect(recordPuts(kv.calls.put)).toHaveLength(2)
+      expect(kv.calls.put).toHaveLength(2)
     })
   })
 
@@ -229,16 +229,9 @@ describe('POST /slack/events', () => {
     test('a failing write is logged as kv_limit and the request still returns 200', async () => {
       const kv = fakeKv({put: true})
       expect((await send(messagePayload(), kv)).status).toBe(200)
-      // The record, the thread claim and the inbox's latest pointer are attempted; the pointer fails first,
-      // so the entry write behind it is never reached.
-      expect(kv.calls.put).toHaveLength(3)
-      expect(logged()).toEqual([
-        {...FIELDS, outcome: 'kv_limit'},
-        {...FIELDS, outcome: 'kv_limit'},
-        // The inbox write fails inside deliver(), so its kv_limit carries the routing fields.
-        {...FIELDS, outcome: 'kv_limit', ws: 'root', via: 'channel'},
-        DELIVERED,
-      ])
+      // Both writes are attempted: the record and, for a top-level message, its independent thread claim.
+      expect(kv.calls.put).toHaveLength(2)
+      expect(logged()).toEqual([{...FIELDS, outcome: 'kv_limit'}, {...FIELDS, outcome: 'kv_limit'}, DELIVERED])
     })
 
     test('a failing record write still claims the thread of a top-level message (AC-24)', async () => {
@@ -251,7 +244,7 @@ describe('POST /slack/events', () => {
         },
       } as KVNamespace
       expect((await send(messagePayload(), {...kv, kv: failingRecordWrites})).status).toBe(200)
-      expect(recordPuts(kv.calls.put)).toEqual([
+      expect(kv.calls.put).toEqual([
         {key: `thread:C000TEST:${TS}`, value: 'root', options: {expirationTtl: 30 * 24 * 60 * 60}},
       ])
       expect(logged()).toEqual([{...FIELDS, outcome: 'kv_limit'}, DELIVERED])
@@ -260,7 +253,7 @@ describe('POST /slack/events', () => {
     test('a failing dedupe read is logged as kv_limit and the message is still recorded', async () => {
       const kv = fakeKv({get: true})
       expect((await send(messagePayload(), kv)).status).toBe(200)
-      expect(recordPuts(kv.calls.put)).toHaveLength(2)
+      expect(kv.calls.put).toHaveLength(2)
       expect(logged()).toEqual([
         {...FIELDS, outcome: 'kv_limit'},
         {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
@@ -276,7 +269,7 @@ describe('POST /slack/events', () => {
 
       const key = `msg:2025-11-25:C000TEST:${TS}`
       expect(kv.calls.get).toEqual([key])
-      expect(recordPuts(kv.calls.put)).toEqual([
+      expect(kv.calls.put).toEqual([
         {
           key,
           value: '',
@@ -387,7 +380,7 @@ describe('POST /slack/events', () => {
 
       // The next plain reply still follows the claim.
       await send(messagePayload({...REPLY, ts: '1764092400.000300'}), kv)
-      expect(recordPuts(kv.calls.put).at(-1)?.options?.metadata).toMatchObject({ws: 'forge', via: 'thread'})
+      expect(kv.calls.put.at(-1)?.options?.metadata).toMatchObject({ws: 'forge', via: 'thread'})
     })
 
     test('a claim after the top-level write wins for the following replies', async () => {
@@ -404,7 +397,7 @@ describe('POST /slack/events', () => {
       expect((await worker.fetch(claim, env, fakeCtx)).status).toBe(200)
 
       await send(messagePayload(REPLY), kv)
-      expect(recordPuts(kv.calls.put).at(-1)?.options?.metadata).toMatchObject({ws: 'forge', via: 'thread'})
+      expect(kv.calls.put.at(-1)?.options?.metadata).toMatchObject({ws: 'forge', via: 'thread'})
     })
 
     test('a failed claim read logs kv_limit and routes by channel', async () => {
@@ -416,7 +409,7 @@ describe('POST /slack/events', () => {
         {...FIELDS, ts: REPLY.ts, outcome: 'recorded', ws: 'root', via: 'channel'},
         {...FIELDS, ts: REPLY.ts, outcome: 'delivered', ws: 'root', via: 'channel', status: 200},
       ])
-      expect(recordPuts(kv.calls.put)).toHaveLength(1)
+      expect(kv.calls.put).toHaveLength(1)
     })
 
     test('a failed claim read routes a directive-bearing reply by channel', async () => {
@@ -446,7 +439,7 @@ describe('POST /slack/events', () => {
         {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
         DELIVERED,
       ])
-      expect(recordPuts(kv.calls.put)).toHaveLength(1)
+      expect(kv.calls.put).toHaveLength(1)
     })
   })
 
