@@ -67,7 +67,7 @@ json.dump(data, open(os.path.join(state, 'counter.json'), 'w'))
 fcntl.flock(lock, fcntl.LOCK_UN)
 `
 
-type Request = {method: string; path: string; auth: string | null; body: string}
+type Request = {method: string; path: string; auth: string | null; ua: string | null; body: string}
 
 describe('fast-lane runner', () => {
   let dir: string
@@ -87,6 +87,7 @@ describe('fast-lane runner', () => {
           method: req.method,
           path: url.pathname + url.search,
           auth: req.headers.get('authorization'),
+          ua: req.headers.get('user-agent'),
           body: req.method === 'POST' ? await req.text() : '',
         })
         if (url.pathname === '/inbox' && req.method === 'GET') {
@@ -197,6 +198,14 @@ describe('fast-lane runner', () => {
     const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
     expect(counter.runs).toBe(5)
     expect(counter.max).toBeLessThanOrEqual(2)
+  })
+
+  test('every bridge call carries the runner user-agent (Cloudflare 403s the urllib default)', async () => {
+    const {env} = setup([entry(1764092400000, NAZAR)])
+    await runOnce(env)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.ua === 'crucible-fast-lane-runner/1.0')).toBe(true)
   })
 
   test('resumes after the stored cursor', async () => {
