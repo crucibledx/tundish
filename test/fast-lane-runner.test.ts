@@ -333,10 +333,10 @@ describe('fast-lane runner', () => {
     const cmd = JSON.parse(stdout) as string[]
     expect(cmd.some((token) => token.includes('~'))).toBe(false)
     expect(cmd[cmd.length - 1]).toBe('PROMPT')
-    // The reply posts through the Slack connector and runs forward.py; --auto low blocks both.
+    // Only --auto high lets a non-interactive exec post the Slack reply; lower levels block or cancel it.
     const auto = cmd.indexOf('--auto')
     expect(auto).toBeGreaterThanOrEqual(0)
-    expect(cmd[auto + 1]).toBe('medium')
+    expect(cmd[auto + 1]).toBe('high')
 
     const plist = readFileSync(
       join(import.meta.dir, '..', 'runner', 'com.crucible.fast-lane-runner.daemon.plist'),
