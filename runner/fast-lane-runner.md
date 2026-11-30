@@ -16,7 +16,9 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
   within the grace; such a run can surface in `runs.jsonl` as `timeout` with the timeout wrapper itself
   dying by signal, which is expected.
 - `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
-  Slack connector configured (the reply is posted through it).
+  Slack connector configured (the reply is posted through it). The default command runs `droid exec` with
+  `--auto medium`: the reply posts through the Slack connector and runs `forward.py`, and `--auto low`
+  refuses those writes, so every run would fail with "insufficient permission to proceed".
 - `~/.workstream/bridge.json` with all four fields:
   ```json
   {
