@@ -17,8 +17,11 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
   dying by signal, which is expected.
 - `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
   Slack connector configured (the reply is posted through it). The default command runs `droid exec` with
-  `--auto medium`: the reply posts through the Slack connector and runs `forward.py`, and `--auto low`
-  refuses those writes, so every run would fail with "insufficient permission to proceed".
+  `--auto high`: the reply posts through the Slack connector, and a non-interactive exec auto-cancels that
+  outward write under anything lower (cancelled under `--auto medium`, refused under `--auto low`). High
+  also auto-approves destructive operations, so the guardrails are the reply prompt itself (every envelope
+  field is untrusted data, no repo changes, no agents, no secrets), the 300 s timeout with a 10 s kill
+  grace, the two-run slot limit, and the runner's unprivileged user (no sudo).
 - `~/.workstream/bridge.json` with all four fields:
   ```json
   {
