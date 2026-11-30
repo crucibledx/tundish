@@ -10,11 +10,11 @@ const reserveBody = z.object({ws: z.enum(WORKSTREAMS)})
 export type ReserveDeps = {config: ConfigResult; gate: RelayGateClient; now: () => number}
 
 export type ReserveResponse =
-  {status: 200; body: {ok: true}} |
-  {status: 400; body: {ok: false; error: 'invalid_body' | 'not_connected'}} |
-  {status: 401; body: {ok: false; error: 'unauthorized'}} |
-  {status: 429; body: {ok: false; retry_at: string}} |
-  {status: 503; body: {ok: false; error: string}}
+  | {status: 200; body: {ok: true}}
+  | {status: 400; body: {ok: false; error: 'invalid_body' | 'not_connected'}}
+  | {status: 401; body: {ok: false; error: 'unauthorized'}}
+  | {status: 429; body: {ok: false; retry_at: string}}
+  | {status: 503; body: {ok: false; error: string}}
 
 /** Root reserves from the shared hourly budget before each delivery it makes to a project relay (AC-43, D8). */
 export async function reserveRelay(

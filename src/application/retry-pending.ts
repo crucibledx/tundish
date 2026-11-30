@@ -3,26 +3,14 @@ import {OUTCOMES} from '@infrastructure/logging'
 import type {PendingEntry} from '@infrastructure/pending-store'
 import {postRelay} from '@infrastructure/relay-client'
 
-import {
-  ack,
-  alertGiveUps,
-  DEFAULT_TIMING,
-  type DeliveryDeps,
-  type DeliveryTiming,
-  giveUp,
-} from './deliver'
+import {ack, alertGiveUps, DEFAULT_TIMING, type DeliveryDeps, type DeliveryTiming, giveUp} from './deliver'
 
 /** At most 8 entries per run: the free plan allows 50 subrequests (AC-31). */
 const MAX_PER_RUN = 8
 
 export type RetryPendingDeps = DeliveryDeps
 
-async function keepPending(
-  deps: DeliveryDeps,
-  key: string,
-  entry: PendingEntry,
-  notBefore: string,
-): Promise<void> {
+async function keepPending(deps: DeliveryDeps, key: string, entry: PendingEntry, notBefore: string): Promise<void> {
   const {envelope} = entry
   try {
     await deps.pending.update(key, {...entry, attempts: entry.attempts + 1, not_before: notBefore})

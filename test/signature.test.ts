@@ -1,6 +1,7 @@
 import {afterEach, beforeEach, describe, expect, type Mock, setSystemTime, spyOn, test} from 'bun:test'
 
-import {fakeEnv} from './support/env'
+import {fakeEnv, trackingCtx} from './support/env'
+import {okFetch, stubFetch} from './support/fetch'
 import {fakeKv} from './support/kv'
 import {messagePayload, NOW_SECONDS, postEvent, slackRequest, slackSignature} from './support/slack'
 
@@ -40,8 +41,12 @@ async function expectRejected(req: Request) {
 
 async function expectAccepted(req: Request) {
   const kv = fakeKv()
-  expect((await postEvent(req, fakeEnv({}, {BRIDGE_KV: kv.kv}))).status).toBe(200)
-  // The record, plus the thread claim a top-level message writes (AC-24).
+  const network = stubFetch(okFetch)
+  const track = trackingCtx()
+  expect((await postEvent(req, fakeEnv({}, {BRIDGE_KV: kv.kv}), track.ctx)).status).toBe(200)
+  await track.drain()
+  network.restore()
+  // The record, plus the thread claim a top-level message writes (AC-24); a 2xx relay adds no KV writes.
   expect(kv.calls.put).toHaveLength(2)
 }
 

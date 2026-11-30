@@ -1,4 +1,3 @@
-import {deliver, type DeliveryDeps} from '@application/deliver'
 import type {BridgeConfig, ConfigResult} from '@domain/config'
 import {messageRecord, recordKey} from '@domain/message-record'
 import {route} from '@domain/route'
@@ -12,6 +11,7 @@ import {
   parseSlackPayload,
 } from '@domain/slack-event'
 import type {Workstream} from '@domain/workstreams'
+import {deliver, type DeliveryDeps} from '@application/deliver'
 import {type Decision, OUTCOMES} from '@infrastructure/logging'
 import type {MessageStore} from '@infrastructure/message-store'
 import {type SignedRequest, verifySlackSignature} from '@infrastructure/slack-signature'
@@ -130,4 +130,11 @@ async function recordMessage(
     }
   }
   if (recorded) log({...fields, outcome: OUTCOMES.RECORDED, ws: decision.ws, via: decision.via})
+
+  // Delivery and acks run after the 200; a surprise failure is logged, never thrown back at Slack.
+  waitUntil(
+    deliver(delivery, message, decision, payload.eventId).catch(() => {
+      log({...fields, outcome: OUTCOMES.FAILED, ws: decision.ws, via: decision.via})
+    }),
+  )
 }

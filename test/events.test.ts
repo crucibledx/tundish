@@ -1,20 +1,30 @@
 import {afterEach, beforeEach, describe, expect, type Mock, setSystemTime, spyOn, test} from 'bun:test'
 
 import worker from '../src/index'
-import {FAKE_SECRETS, fakeCtx, fakeEnv} from './support/env'
+import {clearUserNameCache} from '../src/infrastructure/slack-client'
+import {FAKE_SECRETS, fakeCtx, fakeEnv, trackingCtx} from './support/env'
+import {okFetch, relayPosts, stubFetch} from './support/fetch'
 import {fakeKv} from './support/kv'
 import {messagePayload, NOW_SECONDS, postEvent, slackRequest} from './support/slack'
 
 const MAX_BYTES = 256 * 1024
 const TS = '1764092400.000100'
 const FIELDS = {event_id: 'Ev000TEST', channel: 'C000TEST', ts: TS}
+const DELIVERED = {...FIELDS, outcome: 'delivered', ws: 'root', via: 'channel', status: 200}
 
 let logSpy: Mock<typeof console.log>
+let track: ReturnType<typeof trackingCtx>
+let network: ReturnType<typeof stubFetch>
 beforeEach(() => {
   setSystemTime(new Date(NOW_SECONDS * 1000))
   logSpy = spyOn(console, 'log').mockImplementation(() => {})
+  track = trackingCtx()
+  network = stubFetch(okFetch)
+  clearUserNameCache()
 })
-afterEach(() => {
+afterEach(async () => {
+  await track.drain()
+  network.restore()
   setSystemTime()
   logSpy.mockRestore()
 })
@@ -23,7 +33,10 @@ const logLines = () => logSpy.mock.calls.map(([line]) => String(line))
 const logged = () => logLines().map((line) => JSON.parse(line) as Record<string, unknown>)
 
 async function send(body: string, kv = fakeKv(), overrides: Parameters<typeof fakeEnv>[0] = {}) {
-  return postEvent(await slackRequest(body), fakeEnv(overrides, {BRIDGE_KV: kv.kv}))
+  const response = await postEvent(await slackRequest(body), fakeEnv(overrides, {BRIDGE_KV: kv.kv}), track.ctx)
+  // Drain the waitUntil delivery so log and KV assertions see the final state.
+  await track.drain()
+  return response
 }
 
 function streamOf(text: string): ReadableStream<Uint8Array> {
@@ -134,7 +147,7 @@ describe('POST /slack/events', () => {
       expect((await send(messagePayload(event), kv)).status).toBe(200)
       expect(kv.calls.put).toHaveLength(writes)
       expect(kv.calls.put[0]?.key.startsWith('msg:')).toBe(true)
-      expect(logged().map((line) => line.outcome)).toEqual(['recorded'])
+      expect(logged().map((line) => line.outcome)).toEqual(['recorded', 'delivered'])
     })
   })
 
@@ -146,13 +159,17 @@ describe('POST /slack/events', () => {
       const first = await slackRequest(body)
       const retry = new Request(first.url, {method: 'POST', headers: first.headers, body})
 
-      expect((await postEvent(first, env)).status).toBe(200)
-      expect((await postEvent(retry, env)).status).toBe(200)
+      expect((await postEvent(first, env, track.ctx)).status).toBe(200)
+      expect((await postEvent(retry, env, track.ctx)).status).toBe(200)
+      await track.drain()
       expect(kv.calls.put).toHaveLength(2)
       expect(logged()).toEqual([
         {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
+        DELIVERED,
         {...FIELDS, outcome: 'ignored:duplicate'},
       ])
+      // From #6, the retried event is not delivered twice (AC-15).
+      expect(relayPosts(network.calls)).toHaveLength(1)
     })
 
     test('a redelivery with a new event_id finds the same record', async () => {
@@ -214,10 +231,7 @@ describe('POST /slack/events', () => {
       expect((await send(messagePayload(), kv)).status).toBe(200)
       // Both writes are attempted: the record and, for a top-level message, its independent thread claim.
       expect(kv.calls.put).toHaveLength(2)
-      expect(logged()).toEqual([
-        {...FIELDS, outcome: 'kv_limit'},
-        {...FIELDS, outcome: 'kv_limit'},
-      ])
+      expect(logged()).toEqual([{...FIELDS, outcome: 'kv_limit'}, {...FIELDS, outcome: 'kv_limit'}, DELIVERED])
     })
 
     test('a failing record write still claims the thread of a top-level message (AC-24)', async () => {
@@ -233,7 +247,7 @@ describe('POST /slack/events', () => {
       expect(kv.calls.put).toEqual([
         {key: `thread:C000TEST:${TS}`, value: 'root', options: {expirationTtl: 30 * 24 * 60 * 60}},
       ])
-      expect(logged()).toEqual([{...FIELDS, outcome: 'kv_limit'}])
+      expect(logged()).toEqual([{...FIELDS, outcome: 'kv_limit'}, DELIVERED])
     })
 
     test('a failing dedupe read is logged as kv_limit and the message is still recorded', async () => {
@@ -243,6 +257,7 @@ describe('POST /slack/events', () => {
       expect(logged()).toEqual([
         {...FIELDS, outcome: 'kv_limit'},
         {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
+        DELIVERED,
       ])
     })
   })
@@ -331,7 +346,10 @@ describe('POST /slack/events', () => {
         value: 'forge',
         options: {expirationTtl: 30 * 24 * 60 * 60},
       })
-      expect(logged()).toEqual([{...FIELDS, outcome: 'recorded', ws: 'forge', via: 'prefix'}])
+      expect(logged()).toEqual([
+        {...FIELDS, outcome: 'recorded', ws: 'forge', via: 'prefix'},
+        {...FIELDS, outcome: 'delivered', ws: 'forge', via: 'prefix', status: 200},
+      ])
     })
 
     test('a reply in a claimed thread goes to the claimer, via thread (AC-23)', async () => {
@@ -340,7 +358,10 @@ describe('POST /slack/events', () => {
       expect((await send(messagePayload(REPLY), kv)).status).toBe(200)
       expect(kv.calls.get).toContain(CLAIM_KEY)
       expect(kv.calls.put[1]?.options?.metadata).toMatchObject({event: 'reply', ws: 'forge', via: 'thread'})
-      expect(logged()).toEqual([{...FIELDS, ts: REPLY.ts, outcome: 'recorded', ws: 'forge', via: 'thread'}])
+      expect(logged()).toEqual([
+        {...FIELDS, ts: REPLY.ts, outcome: 'recorded', ws: 'forge', via: 'thread'},
+        {...FIELDS, ts: REPLY.ts, outcome: 'delivered', ws: 'forge', via: 'thread', status: 200},
+      ])
     })
 
     test('replies never rewrite the claim, so its TTL runs out on its own', async () => {
@@ -386,6 +407,7 @@ describe('POST /slack/events', () => {
         {...FIELDS, ts: REPLY.ts, outcome: 'kv_limit'},
         {...FIELDS, ts: REPLY.ts, outcome: 'kv_limit'},
         {...FIELDS, ts: REPLY.ts, outcome: 'recorded', ws: 'root', via: 'channel'},
+        {...FIELDS, ts: REPLY.ts, outcome: 'delivered', ws: 'root', via: 'channel', status: 200},
       ])
       expect(kv.calls.put).toHaveLength(1)
     })
@@ -403,8 +425,41 @@ describe('POST /slack/events', () => {
       expect(logged()).toEqual([
         {...FIELDS, outcome: 'kv_limit'},
         {...FIELDS, outcome: 'recorded', ws: 'root', via: 'channel'},
+        DELIVERED,
       ])
       expect(kv.calls.put).toHaveLength(1)
+    })
+  })
+
+  describe('user_name (AC-33)', () => {
+    const envelope = () => relayPosts(network.calls)[0]?.body
+
+    test('the display name is preferred', async () => {
+      await send(messagePayload())
+      expect(envelope()).toMatchObject({user_name: 'Fake Display'})
+    })
+
+    test('an empty display name falls back to the real name', async () => {
+      network.restore()
+      network = stubFetch((call) =>
+        call.url.includes('slack.com/api/users.info')
+          ? Response.json({ok: true, user: {profile: {display_name: '', real_name: 'Fake Real'}}})
+          : okFetch(call),
+      )
+      await send(messagePayload())
+      expect(envelope()).toMatchObject({user_name: 'Fake Real'})
+    })
+
+    test('a failing users.info falls back to the user id in the envelope, never in the logs', async () => {
+      network.restore()
+      network = stubFetch((call) =>
+        call.url.includes('slack.com/api/users.info')
+          ? Response.json({ok: false, error: 'user_not_found'})
+          : okFetch(call),
+      )
+      await send(messagePayload())
+      expect(envelope()).toMatchObject({user_name: 'U000TEST', user: 'U000TEST'})
+      expect(logLines().join('\n')).not.toContain('U000TEST')
     })
   })
 })
