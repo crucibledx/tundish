@@ -1,0 +1,22 @@
+import type {Workstream} from './workstreams'
+
+const capitalize = (ws: Workstream): string => ws.charAt(0).toUpperCase() + ws.slice(1)
+
+/** The exact notice strings of D1 and D2 (AC-32). */
+export const NOTICES = {
+  /** D1 ack for a top-level message, a reply in its thread, posted only after the relay answers 2xx. */
+  ack: (ws: Workstream): string => `Sent to ${capitalize(ws)}.`,
+  /** The directive or claim named a workstream with no relay; posted only after a 2xx to the fallback. */
+  notConnected: (ws: Workstream, target: Workstream): string =>
+    `${capitalize(ws)} is not connected yet; sent to ${capitalize(target)}.`,
+  /** D2, when an envelope is first stored as pending. */
+  retrying: (ws: Workstream): string => `Could not reach ${capitalize(ws)} yet, retrying.`,
+  /** The relay gate refused: hourly budget held, sent after the next UTC hour. */
+  hold: (ws: Workstream, retryAt: string): string =>
+    `${capitalize(ws)} is at its hourly limit; this will be sent after ${retryAt.slice(11, 13)}:00 UTC.`,
+  /** D2, when the bridge gives up. */
+  giveUp: (ws: Workstream): string => `Could not deliver this to ${capitalize(ws)}. The maintainers have been told.`,
+  /** One top-level alert in the first root channel, at most one per workstream per hour. */
+  alert: (count: number, ws: Workstream): string =>
+    `Slack bridge: could not deliver ${count} message(s) to ${capitalize(ws)}. Check its relay.`,
+} as const
