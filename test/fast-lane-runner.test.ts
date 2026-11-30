@@ -693,17 +693,43 @@ describe('fast-lane runner', () => {
     expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
   })
 
-  test('a droid missing from the daemon env PATH loses nothing: no ack, no cursor', async () => {
-    const entries = [entry(1764092400000, NAZAR)]
-    const {env, state} = setup(entries)
-    env.FAST_LANE_DROID_CMD = 'no-such-bare-droid'
-    const daemonEnv = join(dir, 'daemon.env')
-    writeFileSync(daemonEnv, `PATH=${join(dir, 'empty-bin')}\n`)
-    env.FAST_LANE_DAEMON_ENV = daemonEnv
-    const stdout = await runOnce(env)
+  test.skipIf(TIMEOUT_BIN === undefined)(
+    'a droid only on the runner PATH is not acked when the daemon env PATH excludes it',
+    async () => {
+      const entries = [entry(1764092400000, NAZAR)]
+      const {env, state} = setup(entries)
+      const runnerBin = join(dir, 'runner-bin')
+      mkdirSync(runnerBin)
+      writeFileSync(join(runnerBin, 'runner-only-droid'), '#!/bin/sh\nexit 0\n', {mode: 0o755})
+      env.PATH = `${runnerBin}:${env.PATH}`
+      env.FAST_LANE_DROID_CMD = 'runner-only-droid'
+      const daemonEnv = join(dir, 'daemon.env')
+      writeFileSync(daemonEnv, `PATH=${join(dir, 'empty-bin')}\n`)
+      env.FAST_LANE_DAEMON_ENV = daemonEnv
+      // With the timeout wrapper, a wrong preflight would spawn timeout and ack the entry.
+      env.FAST_LANE_TIMEOUT_CMD = TIMEOUT_BIN as string
+      const stdout = await runOnce(env)
 
-    expect(stdout).toContain('could not start droid')
-    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
-    expect(existsSync(join(state, 'cursor'))).toBe(false)
+      expect(stdout).toContain('could not start droid')
+      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+      expect(existsSync(join(state, 'cursor'))).toBe(false)
+    },
+  )
+
+  test('non-static daemon env assignments are skipped and cannot override inherited values', async () => {
+    const {env, droidState} = setup([entry(1764092400000, NAZAR)])
+    const daemonEnv = join(dir, 'daemon.env')
+    writeFileSync(
+      daemonEnv,
+      ['FAST_LANE_TEST_AUTH=$(touch /tmp/fast-lane-pwned)', "FAST_LANE_TEST_QUOTED='$FACTORY_API_KEY'"].join('\n'),
+    )
+    env.FAST_LANE_DAEMON_ENV = daemonEnv
+    env.FAST_LANE_TEST_AUTH = 'inherited-wins'
+    await runOnce(env)
+
+    const childEnv = JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8'))
+    expect(childEnv.auth).toBe('inherited-wins')
+    expect(childEnv.quoted).toBe('$FACTORY_API_KEY')
+    expect(existsSync('/tmp/fast-lane-pwned')).toBe(false)
   })
 })
