@@ -54,7 +54,8 @@ It is a LaunchDaemon, not a LaunchAgent, because the smith account has no GUI se
 user-domain agent cannot be loaded headless, while a daemon with `UserName smith` runs the runner as smith
 at boot and restarts it if it crashes (KeepAlive, 10 s throttle). The plist sets `HOME`, `USER` and `PATH`
 so the runner and the `droid` it spawns resolve smith's home and `~/.local/bin` exactly as a login shell
-would.
+would. The daemon is the only supported install; the user-domain LaunchAgent is retired (its plist is gone
+from the repo and from the Mac mini, where the daemon already runs the runner).
 
 ## Operate
 
