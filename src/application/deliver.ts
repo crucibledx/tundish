@@ -44,16 +44,12 @@ export type DeliveryDeps = {
   log: (decision: Decision) => void
 }
 
-type LogFields = Pick<Decision, 'channel' | 'ts' | 'ws' | 'via'>
+type LogFields = Pick<Decision, 'event_id' | 'channel' | 'ts' | 'ws' | 'via'>
 
 const inMs = (deps: DeliveryDeps, ms: number): string => new Date(deps.now() + ms).toISOString()
 
 /** A failing Slack call is logged, not retried, and never affects delivery (AC-32). */
-async function notice(
-  deps: DeliveryDeps,
-  fields: LogFields,
-  post: () => Promise<void>,
-): Promise<void> {
+async function notice(deps: DeliveryDeps, fields: LogFields, post: () => Promise<void>): Promise<void> {
   try {
     await post()
   } catch {
@@ -155,8 +151,9 @@ export async function deliverEnvelope(
   via: string,
   unconnected: Workstream | undefined,
   timing: DeliveryTiming = DEFAULT_TIMING,
+  eventId?: string,
 ): Promise<'delivered' | 'pending' | 'failed'> {
-  const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
+  const fields: LogFields = {event_id: eventId, channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
   let reserved
   try {
     reserved = await deps.gate.reserve(envelope.ws, deps.now())
@@ -203,8 +200,10 @@ export async function deliver(
   deps: DeliveryDeps,
   message: HumanMessage,
   decision: RouteDecision,
+  eventId?: string,
+  timing: DeliveryTiming = DEFAULT_TIMING,
 ): Promise<'delivered' | 'pending' | 'failed'> {
   const userName = await deps.slack.userName(message.user)
   const envelope = relayEnvelope(message, {ws: decision.ws, kind: decision.kind}, userName)
-  return deliverEnvelope(deps, envelope, decision.via, decision.unconnected)
+  return deliverEnvelope(deps, envelope, decision.via, decision.unconnected, timing, eventId)
 }

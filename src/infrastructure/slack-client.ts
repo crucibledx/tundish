@@ -18,11 +18,7 @@ export type SlackClient = {
 }
 
 /** The Slack Web API with the bot token; every call times out after 3 s. */
-export function webApiClient(
-  token: string,
-  fetchImpl: typeof fetch = fetch,
-  timeoutMs = USER_TIMEOUT_MS,
-): SlackClient {
+export function webApiClient(token: string, fetchImpl: typeof fetch = fetch, timeoutMs = USER_TIMEOUT_MS): SlackClient {
   const call = async (method: string, body: Record<string, string>): Promise<void> => {
     const response = await fetchImpl(`${SLACK_API}/${method}`, {
       method: 'POST',

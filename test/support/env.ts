@@ -1,6 +1,8 @@
 import type {SecretName} from '@domain/config'
 import type {Env} from '@infrastructure/env'
 
+import {fakeGate} from './gate'
+
 export const FAKE_SECRETS: Record<SecretName, string> = {
   SLACK_SIGNING_SECRET: 'fake-signing-secret',
   SLACK_BOT_TOKEN: 'xoxb-fake',
@@ -12,14 +14,25 @@ export const FAKE_SECRETS: Record<SecretName, string> = {
 
 export function fakeEnv(
   overrides: Partial<Record<SecretName, string | undefined>> = {},
-  bindings: Partial<Pick<Env, 'BRIDGE_KV'>> = {},
+  bindings: Partial<Pick<Env, 'BRIDGE_KV' | 'RELAY_GATE'>> = {},
 ): Env {
   return {
     ...FAKE_SECRETS,
     ...overrides,
     BRIDGE_KV: bindings.BRIDGE_KV ?? ({} as KVNamespace),
-    RELAY_GATE: {} as DurableObjectNamespace,
+    RELAY_GATE: bindings.RELAY_GATE ?? fakeGate().namespace,
   }
 }
 
 export const fakeCtx = {waitUntil: () => {}, passThroughOnException: () => {}, props: {}} as unknown as ExecutionContext
+
+/** A ctx whose waitUntil promises can be awaited, so tests see the delivery they triggered. */
+export function trackingCtx() {
+  const promises: Promise<unknown>[] = []
+  const ctx = {
+    waitUntil: (promise: Promise<unknown>) => promises.push(promise),
+    passThroughOnException: () => {},
+    props: {},
+  } as unknown as ExecutionContext
+  return {ctx, promises, drain: () => Promise.all(promises)}
+}
