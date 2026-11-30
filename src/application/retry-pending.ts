@@ -37,7 +37,9 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
   const expiredFirst = (key: {deadline: string}) => (key.deadline <= nowIso ? 0 : 1)
   // The message ts ends the key (pending:<channel>:<ts>), so the oldest message sorts first across channels.
   const messageTs = (key: {key: string}) => key.key.slice(key.key.lastIndexOf(':') + 1)
+  // Future holds cost nothing to skip, so the 8 slots go to entries expired or due right now (AC-31).
   const batch = keys
+    .filter((key) => key.deadline <= nowIso || key.not_before <= nowIso)
     .sort((a, b) => {
       const byExpiry = expiredFirst(a) - expiredFirst(b)
       if (byExpiry !== 0) return byExpiry
@@ -59,7 +61,8 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
     const {envelope} = entry
     const fields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws}
 
-    if (entry.deadline <= nowIso) {
+    // Each entry is judged against the current clock: earlier entries' gate, relay and Slack calls take real time.
+    if (entry.deadline <= new Date(deps.now()).toISOString()) {
       await giveUp(deps, envelope)
       givenUp.set(envelope.ws, (givenUp.get(envelope.ws) ?? 0) + 1)
       try {
@@ -69,11 +72,12 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
       }
       continue
     }
-    if (entry.not_before > nowIso) continue
+    if (entry.not_before > new Date(deps.now()).toISOString()) continue
 
-    // A workstream that lost its relay since the entry was stored is re-routed by channel (AC-31).
+    // A workstream that lost its relay since the entry was stored is re-routed by channel (AC-31); a delivered
+    // fallback envelope still owes the not-connected note from its original routing (AC-32).
     const connected = deps.config.relayUrls[envelope.ws] !== undefined
-    const unconnected = connected ? undefined : envelope.ws
+    const unconnected = connected ? entry.unconnected : envelope.ws
     const target = connected ? envelope.ws : deps.config.channelMap[envelope.channel]
     if (target === undefined) continue
     const out = {...envelope, ws: target}
@@ -90,6 +94,18 @@ export async function retryPending(deps: DeliveryDeps, timing: DeliveryTiming = 
     }
     if (!reserved.ok) {
       await keepPending(deps, key, entry, reserved.retry_at)
+      continue
+    }
+
+    // The reservation took real time: the deadline may have passed while it ran, so recheck before the send.
+    if (entry.deadline <= new Date(deps.now()).toISOString()) {
+      await giveUp(deps, out, 'channel')
+      givenUp.set(out.ws, (givenUp.get(out.ws) ?? 0) + 1)
+      try {
+        await deps.pending.delete(key)
+      } catch {
+        deps.log({...outFields, outcome: OUTCOMES.KV_LIMIT})
+      }
       continue
     }
 

@@ -61,13 +61,14 @@ export function fakeDelivery(
   const sleeps: number[] = []
   const logs: Decision[] = []
   let nowValue = options.now ?? NOW_MS
+  const stub = (ws: string) =>
+    gate.namespace.get(gate.namespace.idFromName(ws)) as unknown as {
+      reserve(now: number): Promise<{ok: true} | {ok: false; retry_at: string}>
+      claimAlert(hour: string): Promise<boolean>
+    }
   const client: RelayGateClient = {
-    reserve: (ws, nowMs) =>
-      (
-        gate.namespace.get(gate.namespace.idFromName(ws)) as unknown as {
-          reserve(now: number): Promise<{ok: true} | {ok: false; retry_at: string}>
-        }
-      ).reserve(nowMs),
+    reserve: (ws, nowMs) => stub(ws).reserve(nowMs),
+    claimAlert: (ws, hour) => stub(ws).claimAlert(hour),
   }
   const deps: DeliveryDeps = {
     config: fakeConfig(),

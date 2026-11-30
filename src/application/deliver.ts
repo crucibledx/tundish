@@ -51,6 +51,8 @@ type LogFields = Pick<Decision, 'event_id' | 'channel' | 'ts' | 'ws' | 'via'>
 
 /** Room the last retry leaves for the pending write and the D2 notice (a Slack call times out after 3 s). */
 const FINALIZE_MS = 4_000
+/** Room a retry leaves for its reservation; the gate call fails closed after 2 s. */
+const RESERVE_MS = 2_500
 
 const inMs = (deps: DeliveryDeps, ms: number): string => new Date(deps.now() + ms).toISOString()
 
@@ -84,9 +86,9 @@ export async function ack(
 }
 
 /**
- * One alert per workstream per UTC hour, in the first channel mapped to root (D2). The spec prescribes the KV key;
- * the check-and-mark is best-effort under concurrency (a simultaneous give-up could double-post), which the spec's
- * at-most-once phrasing accepts.
+ * At most one alert per workstream per UTC hour, in the first channel mapped to root (D2). The claim is atomic in
+ * the per-workstream relay gate; the spec-prescribed KV marker stays as the record of the alert, so its write is
+ * best-effort and never decides whether the alert posts.
  */
 export async function alertGiveUps(deps: DeliveryDeps, counts: ReadonlyMap<Workstream, number>): Promise<void> {
   const rootChannel = Object.entries(deps.config.channelMap).find(([, ws]) => ws === 'root')?.[0]
@@ -94,13 +96,18 @@ export async function alertGiveUps(deps: DeliveryDeps, counts: ReadonlyMap<Works
   const hour = new Date(deps.now()).toISOString().slice(0, 13)
   const secondsLeft = Math.floor(3_600_000 - (deps.now() % 3_600_000)) / 1_000 + 60
   for (const [ws, count] of counts) {
-    const key = `alerted:${ws}:${hour}`
+    let claimed
     try {
-      if ((await deps.kv.get(key)) !== null) continue
-      await deps.kv.put(key, '1', {expirationTtl: secondsLeft})
+      claimed = await deps.gate.claimAlert(ws, hour)
     } catch {
-      deps.log({outcome: OUTCOMES.KV_LIMIT})
+      deps.log({channel: rootChannel, ws, outcome: OUTCOMES.KV_LIMIT})
       continue
+    }
+    if (!claimed) continue
+    try {
+      await deps.kv.put(`alerted:${ws}:${hour}`, '1', {expirationTtl: secondsLeft})
+    } catch {
+      deps.log({channel: rootChannel, ws, outcome: OUTCOMES.KV_LIMIT})
     }
     await notice(deps, {channel: rootChannel, ws}, () => deps.slack.postMessage(rootChannel, NOTICES.alert(count, ws)))
   }
@@ -120,6 +127,7 @@ async function holdAsPending(
   deps: DeliveryDeps,
   envelope: Envelope,
   via: string,
+  unconnected: Workstream | undefined,
   attempts: number,
   notBefore: string,
   hold: {retryAt: string} | undefined,
@@ -132,6 +140,7 @@ async function holdAsPending(
       attempts,
       not_before: notBefore,
       deadline: inMs(deps, timing.pendingDeadlineMs),
+      unconnected,
     })
   } catch {
     deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
@@ -152,8 +161,10 @@ function relayTarget(deps: DeliveryDeps, ws: Workstream): {url: string; secret: 
 }
 
 /**
- * The request path: reserve, POST with the 2 s and 6 s retries inside the 20 s deadline, ack on 2xx, hold as pending
- * for transient failures, refusals and gate outages, give up with the notice and alert on permanent responses.
+ * The request path: every attempt reserves first (an unsuccessful response does not prove the relay missed the
+ * request, so each arrival counts against the hourly budget, AC-30), POSTs with the 2 s and 6 s retries inside the
+ * 20 s deadline, acks on 2xx, holds as pending for transient failures, refusals and gate outages, and gives up with
+ * the notice and alert on permanent responses.
  */
 export async function deliverEnvelope(
   deps: DeliveryDeps,
@@ -166,17 +177,6 @@ export async function deliverEnvelope(
   deadlineAt?: number,
 ): Promise<'delivered' | 'pending' | 'failed'> {
   const fields: LogFields = {event_id: eventId, channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
-  let reserved
-  try {
-    reserved = await deps.gate.reserve(envelope.ws, deps.now())
-  } catch {
-    deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
-    return holdAsPending(deps, envelope, via, 0, inMs(deps, timing.retryPendingMs), undefined, timing)
-  }
-  if (!reserved.ok) {
-    return holdAsPending(deps, envelope, via, 0, reserved.retry_at, {retryAt: reserved.retry_at}, timing)
-  }
-
   const target = relayTarget(deps, envelope.ws)
   if (target === undefined) {
     await giveUp(deps, envelope, via)
@@ -187,6 +187,34 @@ export async function deliverEnvelope(
   const body = JSON.stringify(envelope)
   const deadline = deadlineAt ?? deps.now() + timing.deadlineMs
   for (let attempt = 0; ; attempt++) {
+    let reserved
+    try {
+      reserved = await deps.gate.reserve(envelope.ws, deps.now())
+    } catch {
+      deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
+      return holdAsPending(
+        deps,
+        envelope,
+        via,
+        unconnected,
+        attempt,
+        inMs(deps, timing.retryPendingMs),
+        undefined,
+        timing,
+      )
+    }
+    if (!reserved.ok) {
+      return holdAsPending(
+        deps,
+        envelope,
+        via,
+        unconnected,
+        attempt,
+        reserved.retry_at,
+        {retryAt: reserved.retry_at},
+        timing,
+      )
+    }
     const result = await postRelay(deps.fetch, target.url, target.secret, body, timing.attemptTimeoutMs)
     if (result.type === 'accepted') {
       deps.log({...fields, outcome: OUTCOMES.DELIVERED, status: result.status})
@@ -200,8 +228,17 @@ export async function deliverEnvelope(
       return 'failed'
     }
     const delay = result.type === 'ratelimited' ? undefined : timing.retryDelaysMs[attempt]
-    if (delay === undefined || deps.now() + delay + timing.attemptTimeoutMs + FINALIZE_MS > deadline) {
-      return holdAsPending(deps, envelope, via, attempt + 1, inMs(deps, timing.retryPendingMs), undefined, timing)
+    if (delay === undefined || deps.now() + delay + RESERVE_MS + timing.attemptTimeoutMs + FINALIZE_MS > deadline) {
+      return holdAsPending(
+        deps,
+        envelope,
+        via,
+        unconnected,
+        attempt + 1,
+        inMs(deps, timing.retryPendingMs),
+        undefined,
+        timing,
+      )
     }
     await deps.sleep(delay)
   }

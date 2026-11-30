@@ -1,4 +1,5 @@
 import type {Envelope} from '@domain/envelope'
+import type {Workstream} from '@domain/workstreams'
 
 export const PENDING_TTL_SECONDS = 24 * 60 * 60
 export const PENDING_PREFIX = 'pending:'
@@ -10,6 +11,8 @@ export type PendingEntry = {
   not_before: string
   /** ISO time one hour after the entry was first stored; past it, the cron gives up. */
   deadline: string
+  /** The workstream the routing named but could not reach; the cron's ack still posts the not-connected note. */
+  unconnected?: Workstream
 }
 
 export type PendingKey = {key: string; not_before: string; deadline: string}

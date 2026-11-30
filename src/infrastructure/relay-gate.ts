@@ -16,6 +16,9 @@ export type ReserveStore = {
   count(hour: string): number
   increment(hour: string): void
   deleteBefore(hour: string): void
+  /** The UTC hour the hourly give-up alert was last claimed for, if any. */
+  alertHour(): string | null
+  claimAlertHour(hour: string): void
 }
 
 const hourOf = (ms: number): {key: string; nextMs: number} => {
@@ -39,20 +42,36 @@ export function reserveCall(store: ReserveStore, nowMs: number): ReserveResult {
   return {ok: true}
 }
 
+/**
+ * One hourly give-up alert claim, atomic for the same reason as reserve (AC-31): true for the first caller of a UTC
+ * hour, false for the rest. The KV marker next to the records stays as the spec-prescribed record of the alert.
+ */
+export function claimAlertCall(store: ReserveStore, hour: string): boolean {
+  if (store.alertHour() === hour) return false
+  store.claimAlertHour(hour)
+  return true
+}
+
 /** An in-memory store, for the class's tests (AC-30) and the test double of the binding. */
 export function memoryReserveStore(): ReserveStore {
   const hours = new Map<string, number>()
+  let alerted: string | null = null
   return {
     count: (hour) => hours.get(hour) ?? 0,
     increment: (hour) => hours.set(hour, (hours.get(hour) ?? 0) + 1),
     deleteBefore: (hour) => {
       for (const key of [...hours.keys()]) if (key < hour) hours.delete(key)
     },
+    alertHour: () => alerted,
+    claimAlertHour: (hour) => {
+      alerted = hour
+    },
   }
 }
 
 function sqlReserveStore(sql: SqlStorage): ReserveStore {
   sql.exec('CREATE TABLE IF NOT EXISTS reservations (hour TEXT PRIMARY KEY, count INTEGER NOT NULL)')
+  sql.exec('CREATE TABLE IF NOT EXISTS alert (id INTEGER PRIMARY KEY CHECK (id = 1), hour TEXT)')
   return {
     count: (hour) => {
       const row = sql.exec<{count: number}>('SELECT count FROM reservations WHERE hour = ?', hour).toArray()[0]
@@ -66,6 +85,13 @@ function sqlReserveStore(sql: SqlStorage): ReserveStore {
     },
     deleteBefore: (hour) => {
       sql.exec('DELETE FROM reservations WHERE hour < ?', hour)
+    },
+    alertHour: () => {
+      const row = sql.exec<{hour: string}>('SELECT hour FROM alert WHERE id = 1').toArray()[0]
+      return row?.hour ?? null
+    },
+    claimAlertHour: (hour) => {
+      sql.exec('INSERT INTO alert (id, hour) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET hour = excluded.hour', hour)
     },
   }
 }
@@ -84,5 +110,9 @@ export class RelayGate extends DurableObject<Env> {
 
   reserve(nowMs: number): ReserveResult {
     return reserveCall(this.store, nowMs)
+  }
+
+  claimAlert(hour: string): boolean {
+    return claimAlertCall(this.store, hour)
   }
 }

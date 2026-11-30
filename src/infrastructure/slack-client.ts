@@ -1,5 +1,15 @@
+import {z} from 'zod'
+
 const SLACK_API = 'https://slack.com/api'
 const USER_TIMEOUT_MS = 3_000
+
+/** Untrusted boundary input: only an ok users.info with string names counts as a good answer. */
+const usersInfo = z.object({
+  ok: z.boolean(),
+  user: z
+    .object({profile: z.object({display_name: z.string().optional(), real_name: z.string().optional()}).optional()})
+    .optional(),
+})
 
 /** Names are cached for the life of the isolate, so a busy thread costs one users.info per user. */
 const userNameCache = new Map<string, string>()
@@ -46,16 +56,13 @@ export function webApiClient(token: string, fetchImpl: typeof fetch = fetch, tim
           headers: {Authorization: `Bearer ${token}`},
           signal: AbortSignal.timeout(timeoutMs),
         })
-        const result = (await response.json()) as {
-          ok?: boolean
-          user?: {profile?: {display_name?: string; real_name?: string}}
-        }
-        if (result.ok === true) {
-          const profile = result.user?.profile
+        const parsed = response.ok ? usersInfo.safeParse(await response.json()) : undefined
+        if (parsed?.success === true && parsed.data.ok === true) {
+          const profile = parsed.data.user?.profile
           const display = profile?.display_name ?? ''
           const real = profile?.real_name ?? ''
           const name = display !== '' ? display : real !== '' ? real : userId
-          // Only a good answer is cached; a failed or slow users.info falls back to the user id (AC-33).
+          // Only a good answer is cached; a failed, slow or malformed users.info falls back to the user id (AC-33).
           failed = false
           userNameCache.set(userId, name)
           return name

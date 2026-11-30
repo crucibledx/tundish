@@ -490,5 +490,19 @@ describe('POST /slack/events', () => {
       expect(logged()).toContainEqual({...FIELDS, outcome: 'failed', ws: 'root', via: 'channel'})
       expect(logged()).toContainEqual(DELIVERED)
     })
+
+    test('a malformed users.info response falls back to the user id and logs the failed call', async () => {
+      network.restore()
+      network = stubFetch((call) =>
+        call.url.includes('slack.com/api/users.info')
+          ? Response.json({ok: true, user: {profile: {display_name: {nested: 'object'}}}})
+          : okFetch(call),
+      )
+      await send(messagePayload())
+      expect(envelope()).toMatchObject({user_name: 'U000TEST', user: 'U000TEST'})
+      expect(logLines().join('\n')).not.toContain('U000TEST')
+      expect(logged()).toContainEqual({...FIELDS, outcome: 'failed', ws: 'root', via: 'channel'})
+      expect(logged()).toContainEqual(DELIVERED)
+    })
   })
 })

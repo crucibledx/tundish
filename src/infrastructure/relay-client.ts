@@ -14,7 +14,10 @@ export function classifyStatus(status: number): RelayResult {
   return {type: 'permanent', status}
 }
 
-/** One relay attempt with its X-Webhook-Secret (AC-28), times out after `timeoutMs`. */
+/**
+ * One relay attempt with its X-Webhook-Secret (AC-28), times out after `timeoutMs`. Redirects are never followed:
+ * the secret and the body go only to the configured URL, and a 3xx is the permanent response it is.
+ */
 export async function postRelay(
   fetchImpl: typeof fetch,
   url: string,
@@ -28,6 +31,7 @@ export async function postRelay(
       headers: {'Content-Type': 'application/json', 'X-Webhook-Secret': secret},
       body,
       signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'manual',
     })
     return classifyStatus(response.status)
   } catch {

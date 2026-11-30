@@ -57,4 +57,14 @@ describe('RelayGate (AC-30)', () => {
     expect(forge.reserve(NOW)).toEqual({ok: false, retry_at: NEXT_HOUR_ISO})
     expect(ember.reserve(NOW)).toEqual({ok: true})
   })
+
+  test('the hourly alert is claimed at most once per workstream per hour (AC-31)', async () => {
+    const relayGate = gate()
+    const hour = new Date(NOW).toISOString().slice(0, 13)
+    const claims = await Promise.all(Array.from({length: 4}, () => relayGate.claimAlert(hour)))
+    expect(claims.filter(Boolean)).toHaveLength(1)
+    expect(relayGate.claimAlert(hour)).toBe(false)
+    const nextHour = new Date(NOW + HOUR).toISOString().slice(0, 13)
+    expect(relayGate.claimAlert(nextHour)).toBe(true)
+  })
 })

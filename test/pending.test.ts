@@ -94,6 +94,61 @@ describe('pending cron (AC-31)', () => {
     expect(fake.kv.calls.delete).toEqual([KEY(ember.ts)])
   })
 
+  test('future holds do not consume the batch: a due entry behind eight of them is retried (AC-31)', async () => {
+    const fake = fakeDelivery()
+    restore = fake.restore
+    // Eight older budget holds, none due before the next run.
+    for (let i = 0; i < 8; i++) {
+      const held = relayEnvelope(message({ts: `1764092300.00010${i}`}), {ws: 'forge', kind: 'top'}, 'Fake Display')
+      await seed(fake, held.ts, held, {not_before: iso(NOW_MS + 20 * 60_000)})
+    }
+    // One due entry, newer than all eight.
+    await seed(fake, TOP.ts, TOP)
+    await retryPending(fake.deps)
+    expect(relayPosts(fake.network.calls)).toHaveLength(1)
+    expect(fake.kv.calls.delete).toEqual([KEY(TOP.ts)])
+  })
+
+  test('an entry whose deadline passes while an earlier entry is processed gets the give-up, not a retry', async () => {
+    const fake = fakeDelivery({
+      fetch: (call) => {
+        if (call.url.includes('slack.com')) return Response.json({ok: true})
+        fake.advance(10_000)
+        return new Response('{}', {status: 200})
+      },
+    })
+    restore = fake.restore
+    // The older entry's relay call takes 10 s...
+    const older = relayEnvelope(message({ts: '1764092300.000100'}), {ws: 'forge', kind: 'top'}, 'Fake Display')
+    await seed(fake, older.ts, older)
+    // ...pushing the newer one 5 s past its deadline before its turn.
+    await seed(fake, TOP.ts, TOP, {deadline: iso(NOW_MS + 5_000)})
+    await retryPending(fake.deps)
+    // One retry (the older entry), one give-up (the newer); both are deleted.
+    expect(relayPosts(fake.network.calls)).toHaveLength(1)
+    const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
+    expect(texts).toContain('Could not deliver this to Forge. The maintainers have been told.')
+    expect(fake.kv.calls.delete.sort()).toEqual([KEY(older.ts), KEY(TOP.ts)].sort())
+  })
+
+  test('a held fallback envelope acks with the not-connected note after the cron retry (AC-32)', async () => {
+    const fake = fakeDelivery()
+    restore = fake.restore
+    const fallback = relayEnvelope(message({text: 'ember: hi'}), {ws: 'root', kind: 'top'}, 'Fake Display')
+    await fake.deps.pending.put(fallback.channel, fallback.ts, {
+      envelope: fallback,
+      attempts: 0,
+      not_before: iso(NOW_MS - 60_000),
+      deadline: iso(NOW_MS + HOUR),
+      unconnected: 'ember',
+    })
+    await retryPending(fake.deps)
+    const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
+    expect(texts).toContain('Sent to Root.')
+    expect(texts).toContain('Ember is not connected yet; sent to Root.')
+    expect(fake.kv.calls.delete).toEqual([KEY(fallback.ts)])
+  })
+
   test('an entry past its deadline gets the give-up notice and is deleted, even one only ever budget-held', async () => {
     const fake = fakeDelivery()
     restore = fake.restore
