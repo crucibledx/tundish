@@ -730,6 +730,8 @@ describe('fast-lane runner', () => {
         "FAST_LANE_TEST_REJECTED='$FACTORY_API_KEY'",
         "FAST_LANE_TEST_REJECTED='foo''bar'",
         'FAST_LANE_TEST_REJECTED=good # comment',
+        'FAST_LANE_TEST_REJECTED =padded-before',
+        'FAST_LANE_TEST_REJECTED=padded-after ',
         'FAST_LANE_TEST_QUOTED=plain-static',
       ].join('\n'),
     )
