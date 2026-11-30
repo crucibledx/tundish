@@ -20,6 +20,7 @@ const messageEvent = z.object({
   channel: slackId,
   ts: slackTs,
   thread_ts: slackTs.optional(),
+  text: z.string().optional(),
   user: slackId.optional(),
   bot_id: z.string().optional(),
   subtype: z.string().optional(),
