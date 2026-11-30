@@ -326,6 +326,26 @@ ignores events it does not know. Mirrored `/ledger` lines keep it working unchan
   (`recorded`, `delivered`, `ignored:<reason>`, `pending`, `failed`, `kv_limit`, `config_invalid`, `bad_payload`), `ws`,
   `via` and the relay status code. Never message text, user ids or names, tokens, secrets or relay URLs.
 
+### Fast-lane inbox
+
+Added after the spec, as an operational change (tundish#25): the workstream pollers pick messages up on their
+own cadence, which can leave Nazar waiting minutes for a reply. The fast lane closes that gap for his messages
+without changing what the pollers do.
+
+- `deliver()` also writes every routed envelope to the inbox, `inbox:<13-digit ms>:<channel>:<ts>` → envelope JSON,
+  1-hour TTL, plus a `inbox:latest` pointer holding the newest id. A failed inbox write is logged as `kv_limit` and
+  never affects delivery.
+- `GET /inbox?since=<id>` (Bearer `BRIDGE_TOKEN`, like the ledger) returns `{ok, entries}` oldest first; a `since`
+  at or past `inbox:latest` answers `{ok, entries: []}` after one KV read, because a 15-second poller would
+  otherwise spend 5,760 KV lists a day against a free-plan cap of 1,000. A malformed `since` → 400, a KV failure →
+  500 `list_failed`.
+- `POST /inbox/ack {id}` (same auth) deletes the entry; acking an unknown or expired id is still a 200, so a retry
+  after a crash never errors.
+- `runner/fast-lane-runner.py` (stdlib Python, `runner/fast-lane-runner.md` for setup) polls every 15 s under a
+  LaunchAgent, runs only Nazar's envelopes through a local `droid exec` (two at a time, 300 s bound), acks each
+  entry once its run is live, and keeps cursor, kill switch and run log in `~/.workstream/fast-lane/`. Everyone
+  else's envelopes are acked and left to the workstream pollers.
+
 ### Deploy and secrets
 
 - `.github/workflows/ci.yml` calls the org CI (`loop-ci.yml`): format check, lint, typecheck, `bun test`, and build
@@ -418,11 +438,11 @@ and the Worker filters.
 | CPU per request | 10 ms | ~1-3 ms: one HMAC and one JSON parse; network waits do not count |
 | Subrequests per request | 50 | ≤ ~12 per event; ≤ ~36 per cron run (8 entries) |
 | Cron triggers per account | 5 | 1 |
-| KV reads | 100,000 | ~400 (dedupe and thread lookups) |
-| KV writes | 1,000 | ~300 (1 per message, 1 more per top-level, 1 per claim, rare pending and alerts) |
+| KV reads | 100,000 | ~6,400 (5,760 fast-lane polls on the `inbox:latest` pointer, dedupe and thread lookups) |
+| KV writes | 1,000 | ~500 (2 inbox keys and 1 record per message, 1 more per top-level, 1 per claim, rare pending and alerts) |
 | Durable Object requests | 100,000 | ~250 (1 reservation per delivery, bridge and Root) |
 | Durable Object rows written | 100,000 | ~500 (1 per reservation, plus deletes of past hours) |
-| KV lists | 1,000 | ~300 (144 cron, ~150 ledger polls) |
+| KV lists | 1,000 | ~450 (144 cron, ~150 ledger polls, ~200 fast-lane lists while behind) |
 | KV storage | 1 GB | under 5 MB (records under 1 KB, 35-day TTL) |
 
 KV writes are the first limit, at about 600 human messages a day; past it the bridge still delivers (dedupe and ledger are
