@@ -291,18 +291,23 @@ class Runs:
                 started_at, wait_s = float(info['started_at']), float(info['wait_s'])
             except (OSError, ValueError, KeyError, TypeError):
                 pid, stamp, started_at, wait_s = 0, '', 0.0, 0.0
+            parts = slot.name.split(':')
+            marker_key = f'{parts[1]}-{parts[2]}' if len(parts) == 3 else slot.name
             if not (pid > 0 and stamp and pid_alive(pid) and process_stamp(pid) == stamp):
                 # Dead — or worse, a reused pid belonging to someone else after a reboot. Record the
                 # run with its original timings and free the slot; the redelivery starts it fresh.
                 if started_at:
                     record_run(slot.name, wait_s, 'lost', time.time() - started_at)
                     log(f'run {slot.name} died before this runner started; recorded as lost')
+                marker = read_marker(marker_key)
+                if marker is not None and marker.get('state') != 'done':
+                    # Its "started" marker points at the run just rejected; leaving it would ack the
+                    # redelivery without a run whenever that pid is alive again.
+                    (HANDLED / marker_key).unlink(missing_ok=True)
                 for child in slot.iterdir():
                     child.unlink()
                 slot.rmdir()
                 continue
-            parts = slot.name.split(':')
-            marker_key = f'{parts[1]}-{parts[2]}' if len(parts) == 3 else slot.name
             if read_marker(marker_key) is None:
                 # The run file predates the marker (a crash between the two writes): restore it, or
                 # the redelivery of this very id would spawn the same envelope a second time.

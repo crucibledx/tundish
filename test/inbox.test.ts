@@ -3,7 +3,7 @@ import {describe, expect, test} from 'bun:test'
 import {relayEnvelope} from '@domain/envelope'
 import type {RouteDecision} from '@domain/route'
 import {DEFAULT_TIMING, deliver} from '@application/deliver'
-import {ackCall, putCall} from '@infrastructure/inbox-queue'
+import {ackCall, listCall, putCall} from '@infrastructure/inbox-queue'
 import {INBOX_TTL_SECONDS, inboxId, validInboxId} from '@infrastructure/inbox-store'
 
 import worker from '../src/index'
@@ -101,6 +101,16 @@ describe('/inbox', () => {
     // the runner's cursor is already at first.
     const second = putCall(queue.rows, 'C000TEST', TS, '{}', NOW_MS - 60_000)
     expect(second > first).toBe(true)
+  })
+
+  test('the allocation high-water mark survives the expiry sweep', () => {
+    const queue = fakeInboxQueue()
+    const first = putCall(queue.rows, 'C000TEST', TS, '{}', NOW_MS)
+    // The largest (only) entry expires; the list that sweeps it leaves the store empty.
+    expect(listCall(queue.rows, undefined, NOW_MS + INBOX_TTL_SECONDS * 1000 + 1_000)).toEqual([])
+    // Allocating with a clock below the swept id must still beat it: the runner's cursor is there.
+    const after = putCall(queue.rows, 'C000TEST', TS, '{}', NOW_MS - 5_000)
+    expect(after > first).toBe(true)
   })
 
   test('a store failure → 500 list_failed, never a partial batch', async () => {

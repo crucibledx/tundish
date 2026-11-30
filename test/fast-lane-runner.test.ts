@@ -486,6 +486,65 @@ describe('fast-lane runner', () => {
     }
   })
 
+  test('a rejected slot loses its started marker, so the redelivery runs again', async () => {
+    const adopted = entry(1764092400000, NAZAR)
+    const {env, state, droidState} = setup([adopted])
+    // Crash after the marker write, before the ack; the reboot reused the pid for this process.
+    const slot = join(state, 'active', adopted.id)
+    mkdirSync(slot, {recursive: true})
+    writeFileSync(join(slot, 'run.json'), runFile(process.pid, 5, 'bogus-stamp-from-before-the-reboot'))
+    mkdirSync(join(state, 'handled'), {recursive: true})
+    writeFileSync(
+      join(state, 'handled', `${CHANNEL}-${adopted.envelope.ts}`),
+      JSON.stringify({pid: process.pid, state: 'started'}),
+    )
+
+    const stdout = await runOnce(env)
+
+    expect(stdout).not.toContain('adopted run')
+    // The stale marker went down with the slot: the redelivery really ran and was acked.
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+  })
+
+  test('an adopted run that exits is reaped with its original wait and full duration', async () => {
+    const {env, state} = setup([entry(1764092400000, NAZAR)], {FAST_LANE_POLL_S: '0.2'})
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    // A bounded survivor: real process, real stamp, started two seconds "before the restart".
+    const survivor = Bun.spawn(['sleep', '1'])
+    const adoptedId = '1764092400000:C000TESTFASTLANE:1764092400.000100'
+    const slot = join(state, 'active', adoptedId)
+    mkdirSync(slot, {recursive: true})
+    writeFileSync(
+      join(slot, 'run.json'),
+      JSON.stringify({
+        pid: survivor.pid,
+        stamp: execSync(`ps -o lstart= -p ${survivor.pid}`).toString().trim(),
+        started_at: Date.now() / 1000 - 2,
+        wait_s: 33.5, // record_run rounds to one decimal
+      }),
+    )
+    const proc = Bun.spawn(['/usr/bin/python3', RUNNER], {env, stdout: 'pipe', stderr: 'pipe'})
+    try {
+      let record: {id?: string; outcome?: string; wait_s?: number; duration_s?: number} | undefined
+      for (let waited = 0; waited < 200 && !record; waited += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        if (existsSync(join(state, 'runs.jsonl'))) {
+          record = readFileSync(join(state, 'runs.jsonl'), 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+            .find((run) => run.outcome === 'adopted:exit')
+        }
+      }
+      expect(record).toMatchObject({id: adoptedId, wait_s: 33.5})
+      expect(record?.duration_s).toBeGreaterThanOrEqual(2)
+    } finally {
+      proc.kill()
+      await proc.exited
+    }
+  })
+
   test('gtimeout on PATH is resolved when no explicit timeout command is set', async () => {
     const binDir = mkdtempSync(join(tmpdir(), 'fast-lane-bin-'))
     const gtimeout = join(binDir, 'gtimeout')
