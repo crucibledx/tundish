@@ -72,5 +72,7 @@ Logs: `tail -f ~/.workstream/fast-lane/runner.log`. Unload with
 
 Every path and command is an environment variable: `FAST_LANE_STATE_DIR`, `FAST_LANE_BRIDGE_JSON`,
 `FAST_LANE_POLL_S`, `FAST_LANE_SLOTS`, `FAST_LANE_NAZAR`, `FAST_LANE_DROID_CMD` (the whole droid command line,
-without the prompt), `FAST_LANE_TIMEOUT_CMD` (empty disables the timeout wrapper), `FAST_LANE_TMP_DIR`.
+without the prompt), `FAST_LANE_TIMEOUT_CMD` (empty disables the timeout wrapper), `FAST_LANE_TMP_DIR`,
+`FAST_LANE_DAEMON_ENV` (the env file exported into each droid child, default
+`~/.config/droid/daemon.env`; empty disables the injection).
 `--once` runs a single poll, waits for the runs it started, and exits.

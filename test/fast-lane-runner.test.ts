@@ -639,4 +639,71 @@ describe('fast-lane runner', () => {
     expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('"done"')
     expect(stdout).toContain('not found')
   })
+
+  test('an unreadable daemon env warns with the OS error and still runs', async () => {
+    const {env, state, droidState} = setup([entry(1764092400000, NAZAR)])
+    const daemonEnv = join(dir, 'daemon.env')
+    writeFileSync(daemonEnv, 'FAST_LANE_TEST_AUTH=must-not-leak\n')
+    chmodSync(daemonEnv, 0o000)
+    env.FAST_LANE_DAEMON_ENV = daemonEnv
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('cannot read')
+    expect(JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8')).auth).toBeNull()
+    expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('"done"')
+  })
+
+  test('loads ~/.config/droid/daemon.env by default when FAST_LANE_DAEMON_ENV is unset', async () => {
+    const {env, droidState} = setup([entry(1764092400000, NAZAR)])
+    const home = join(dir, 'home')
+    mkdirSync(join(home, '.config', 'droid'), {recursive: true})
+    writeFileSync(join(home, '.config', 'droid', 'daemon.env'), 'FAST_LANE_TEST_AUTH=default-home\n')
+    delete env.FAST_LANE_DAEMON_ENV
+    env.HOME = home
+    await runOnce(env)
+
+    expect(JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8')).auth).toBe('default-home')
+  })
+
+  test('an empty FAST_LANE_DAEMON_ENV disables the default daemon.env', async () => {
+    const {env, droidState} = setup([entry(1764092400000, NAZAR)])
+    const home = join(dir, 'home')
+    mkdirSync(join(home, '.config', 'droid'), {recursive: true})
+    writeFileSync(join(home, '.config', 'droid', 'daemon.env'), 'FAST_LANE_TEST_AUTH=must-not-leak\n')
+    env.HOME = home
+    // setup already pins FAST_LANE_DAEMON_ENV to the empty string
+    await runOnce(env)
+
+    expect(JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8')).auth).toBeNull()
+  })
+
+  test('a bare droid command resolves against the daemon env PATH, not the runner PATH', async () => {
+    const {env, droidState} = setup([entry(1764092400000, NAZAR)])
+    const binDir = join(dir, 'child-bin')
+    mkdirSync(binDir)
+    const bareDroid = join(binDir, 'bare-droid')
+    writeFileSync(bareDroid, `#!/bin/sh\nexec /usr/bin/python3 ${join(dir, 'fake-droid.py')} "$@"\n`)
+    chmodSync(bareDroid, 0o755)
+    env.FAST_LANE_DROID_CMD = 'bare-droid'
+    const daemonEnv = join(dir, 'daemon.env')
+    writeFileSync(daemonEnv, `PATH=${binDir}\n`)
+    env.FAST_LANE_DAEMON_ENV = daemonEnv
+    await runOnce(env)
+
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+  })
+
+  test('a droid missing from the daemon env PATH loses nothing: no ack, no cursor', async () => {
+    const entries = [entry(1764092400000, NAZAR)]
+    const {env, state} = setup(entries)
+    env.FAST_LANE_DROID_CMD = 'no-such-bare-droid'
+    const daemonEnv = join(dir, 'daemon.env')
+    writeFileSync(daemonEnv, `PATH=${join(dir, 'empty-bin')}\n`)
+    env.FAST_LANE_DAEMON_ENV = daemonEnv
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('could not start droid')
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+  })
 })

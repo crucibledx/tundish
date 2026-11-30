@@ -262,8 +262,11 @@ def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
         return {}
     try:
         text = Path(path).read_text()
-    except OSError:
+    except FileNotFoundError:
         log(f'warning: {path} not found; droid exec inherits the runner environment')
+        return {}
+    except OSError as exc:
+        log(f'warning: cannot read {path}: {exc}; droid exec inherits the runner environment')
         return {}
     env: dict[str, str] = {}
     for line in text.splitlines():
@@ -283,15 +286,16 @@ def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
     return env
 
 
-def droid_executable() -> str:
+def droid_executable(env: Optional[dict[str, str]] = None) -> str:
     """The real executable a run would start, checked before Popen: with the timeout wrapper, Popen
-    succeeds even when droid is missing, and the run would be acked without ever starting."""
+    succeeds even when droid is missing, and the run would be acked without ever starting. A bare
+    command resolves against the child environment's PATH (daemon.env may set it), not the runner's."""
     exe = os.path.expanduser(shlex.split(DROID_CMD)[0])
     if os.sep in exe:
         if os.path.isfile(exe) and os.access(exe, os.X_OK):
             return exe
     else:
-        found = shutil.which(exe)
+        found = shutil.which(exe, path=(env or os.environ).get('PATH', os.defpath))
         if found:
             return found
     raise OSError(f'droid executable not found or not executable: {exe}')
@@ -403,8 +407,10 @@ class Runs:
         if any(child_id == inbox_id for child_id, _marker, _started, _wait in self.children.values()):
             raise ValueError(f'{inbox_id} already has a live run')
         # Fails before Popen: with the timeout wrapper a missing droid would spawn fine and exit
-        # 127 only after the entry was acked, losing it.
-        droid_executable()
+        # 127 only after the entry was acked, losing it. The preflight uses the exact environment the
+        # child would get: a daemon.env PATH can make a bare droid resolvable (or not).
+        child_env = {**os.environ, **daemon_env()}
+        droid_executable(child_env)
         wait_s = time.time() - float(envelope['ts'])
         slot = ACTIVE / inbox_id
         # The id grammar was validated, but the slot must provably stay directly under active/.
@@ -420,7 +426,7 @@ class Runs:
                 droid_command(PROMPT.format(file=envelope_file, channel=channel)),
                 stdout=exec_log,
                 stderr=subprocess.STDOUT,
-                env={**os.environ, **daemon_env()},
+                env=child_env,
             )
         except OSError:
             # No run is live, so nothing may claim this envelope later: remove the file and the slot.
