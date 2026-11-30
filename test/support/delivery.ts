@@ -56,19 +56,19 @@ export function fakeDelivery(
 ): FakeDelivery {
   clearUserNameCache()
   const kv = fakeKv()
-  const gate = options.gate ?? fakeGate()
   const network = stubFetch(options.fetch ?? okFetch)
   const sleeps: number[] = []
   const logs: Decision[] = []
   let nowValue = options.now ?? NOW_MS
+  const gate = options.gate ?? fakeGate({}, () => nowValue)
   const stub = (ws: string) =>
     gate.namespace.get(gate.namespace.idFromName(ws)) as unknown as {
       reserve(now: number): Promise<{ok: true} | {ok: false; retry_at: string}>
-      claimAlert(nowMs: number): Promise<boolean>
+      claimAlert(): Promise<boolean>
     }
   const client: RelayGateClient = {
     reserve: (ws, nowMs) => stub(ws).reserve(nowMs),
-    claimAlert: (ws, hour) => stub(ws).claimAlert(hour),
+    claimAlert: (ws) => stub(ws).claimAlert(),
   }
   const deps: DeliveryDeps = {
     config: fakeConfig(),

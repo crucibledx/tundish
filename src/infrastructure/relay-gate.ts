@@ -43,13 +43,13 @@ export function reserveCall(store: ReserveStore, nowMs: number): ReserveResult {
 }
 
 /**
- * One hourly give-up alert claim, atomic for the same reason as reserve (AC-31). The hour is the object's own
- * clock, never the caller's: a delayed caller claims the current hour like everyone else, so it can neither
- * duplicate this hour's alert nor overwrite newer ownership with a stale hour.
+ * One hourly give-up alert claim, atomic for the same reason as reserve (AC-31): true for the first claim of the
+ * hour, false for the rest. Only a later hour may take ownership, so a stale claim can never overwrite a newer one.
  */
 export function claimAlertCall(store: ReserveStore, nowMs: number): boolean {
   const {key} = hourOf(nowMs)
-  if (store.alertHour() === key) return false
+  const claimed = store.alertHour()
+  if (claimed !== null && key <= claimed) return false
   store.claimAlertHour(key)
   return true
 }
@@ -104,17 +104,20 @@ function sqlReserveStore(sql: SqlStorage): ReserveStore {
  */
 export class RelayGate extends DurableObject<Env> {
   private readonly store: ReserveStore
+  private readonly clock: () => number
 
-  constructor(ctx: DurableObjectState, env: Env, store?: ReserveStore) {
+  constructor(ctx: DurableObjectState, env: Env, store?: ReserveStore, clock: () => number = () => Date.now()) {
     super(ctx, env)
     this.store = store ?? sqlReserveStore(ctx.storage.sql)
+    this.clock = clock
   }
 
   reserve(nowMs: number): ReserveResult {
     return reserveCall(this.store, nowMs)
   }
 
-  claimAlert(nowMs: number): boolean {
-    return claimAlertCall(this.store, nowMs)
+  /** Claims the current hour on the object's own clock: no caller, delayed or not, can submit a stale hour. */
+  claimAlert(): boolean {
+    return claimAlertCall(this.store, this.clock())
   }
 }

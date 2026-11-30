@@ -4,7 +4,10 @@ import {claimAlertCall, memoryReserveStore, reserveCall} from '@infrastructure/r
 export type GateCall = {ws: string; nowMs: number}
 
 /** A RELAY_GATE binding with one in-memory store per workstream; `fail` throws, `hang` never resolves. */
-export function fakeGate(fail: {reserve?: boolean; claimAlert?: boolean; hang?: boolean} = {}) {
+export function fakeGate(
+  fail: {reserve?: boolean; claimAlert?: boolean; hang?: boolean} = {},
+  clock: () => number = () => Date.now(),
+) {
   const stores = new Map<string, ReserveStore>()
   const calls: GateCall[] = []
   const storeOf = (id: string): ReserveStore => {
@@ -24,9 +27,9 @@ export function fakeGate(fail: {reserve?: boolean; claimAlert?: boolean; hang?: 
         if (fail.hang) return new Promise(() => {})
         return Promise.resolve(reserveCall(storeOf(id), nowMs))
       },
-      claimAlert: (nowMs: number): Promise<boolean> => {
+      claimAlert: (): Promise<boolean> => {
         if (fail.claimAlert) return Promise.reject(new Error('fake gate failure'))
-        return Promise.resolve(claimAlertCall(storeOf(id), nowMs))
+        return Promise.resolve(claimAlertCall(storeOf(id), clock()))
       },
     }),
   }

@@ -9,7 +9,8 @@ const NOW = 1_764_092_400_000
 const HOUR_END = 1_764_093_600_000
 const NEXT_HOUR_ISO = '2025-11-25T18:00:00.000Z'
 
-const gate = (store = memoryReserveStore()) => new RelayGate({} as DurableObjectState, {} as Env, store)
+const gate = (store = memoryReserveStore(), clock?: () => number) =>
+  new RelayGate({} as DurableObjectState, {} as Env, store, clock)
 
 describe('RelayGate (AC-30)', () => {
   test(`grants exactly ${HOURLY_LIMIT} reservations per workstream per UTC hour`, () => {
@@ -59,12 +60,16 @@ describe('RelayGate (AC-30)', () => {
   })
 
   test('the hourly alert is claimed at most once per workstream per hour (AC-31)', async () => {
-    const relayGate = gate()
-    const claims = await Promise.all(Array.from({length: 4}, () => relayGate.claimAlert(NOW)))
+    let now = NOW
+    const relayGate = gate(memoryReserveStore(), () => now)
+    const claims = await Promise.all(Array.from({length: 4}, () => relayGate.claimAlert()))
     expect(claims.filter(Boolean)).toHaveLength(1)
-    // A delayed caller claims the current hour too: no duplicate, and no stale hour overwriting newer ownership.
-    expect(relayGate.claimAlert(NOW + 30_000)).toBe(false)
-    expect(relayGate.claimAlert(NOW + HOUR)).toBe(true)
-    expect(relayGate.claimAlert(NOW + HOUR)).toBe(false)
+    // The hour is the object's own clock: a delayed caller claims the current hour, and no claim, however
+    // delayed, can submit a stale hour that would overwrite newer ownership and reopen it.
+    now = NOW + 30_000
+    expect(relayGate.claimAlert()).toBe(false)
+    now = NOW + HOUR
+    expect(relayGate.claimAlert()).toBe(true)
+    expect(relayGate.claimAlert()).toBe(false)
   })
 })

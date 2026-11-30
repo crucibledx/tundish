@@ -200,7 +200,7 @@ describe('relay delivery (AC-28, AC-29)', () => {
         fake.advance(2_000)
         return gate.reserve(ws, nowMs)
       },
-      claimAlert: (ws, hour) => gate.claimAlert(ws, hour),
+      claimAlert: (ws) => gate.claimAlert(ws),
     }
     expect(await deliver(fake.deps, message(), FORGE)).toBe('pending')
     // 3 s users.info + 2 s reserve + one 5 s attempt: pending at t=10 s; the retry would end past t=20 s.
