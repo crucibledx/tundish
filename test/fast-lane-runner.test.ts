@@ -344,7 +344,8 @@ describe('fast-lane runner', () => {
     )
     expect(plist).toContain('<key>PATH</key>')
     // A daemon, not an agent: the smith account has no GUI session, so it must run as smith via UserName.
-    expect(plist).toContain('<key>UserName</key>')
+    expect(plist).toMatch(/<key>UserName<\/key>\s*<string>smith<\/string>/)
+    expect(plist).toMatch(/<key>GroupName<\/key>\s*<string>staff<\/string>/)
   })
 
   const TIMEOUT_BIN = [

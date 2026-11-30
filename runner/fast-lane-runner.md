@@ -21,7 +21,8 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
   Slack connector configured (the reply is posted through it). The default command runs `droid exec` with
   `--auto medium`: the reply posts through the Slack connector and runs `forward.py`, and `--auto low`
   refuses those writes, so every run would fail with "insufficient permission to proceed".
-- `~/.workstream/bridge.json` with all four fields:
+- `~/crucible-agents/.workstream/bridge.json` with all four fields (the daemon plist points the runner at
+  it via `FAST_LANE_BRIDGE_JSON`; without that override the runner would read `~/.workstream/bridge.json`):
   ```json
   {
     "url": "https://<tundish worker host>",
@@ -40,6 +41,10 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
 
 ```sh
 mkdir -p ~/.workstream/fast-lane
+# Migrating from the old user-domain LaunchAgent? Remove it FIRST, or both pollers share the
+# inbox and state directory and one message can spawn two droids:
+launchctl bootout user/$(id -u)/com.crucible.fast-lane-runner
+rm -f ~/Library/LaunchAgents/com.crucible.fast-lane-runner.plist
 sudo cp runner/com.crucible.fast-lane-runner.daemon.plist /Library/LaunchDaemons/
 # Adjust the /Users/smith paths and UserName/GroupName if the account or checkout differs.
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.crucible.fast-lane-runner.daemon.plist
@@ -49,9 +54,7 @@ It is a LaunchDaemon, not a LaunchAgent, because the smith account has no GUI se
 user-domain agent cannot be loaded headless, while a daemon with `UserName smith` runs the runner as smith
 at boot and restarts it if it crashes (KeepAlive, 10 s throttle). The plist sets `HOME`, `USER` and `PATH`
 so the runner and the `droid` it spawns resolve smith's home and `~/.local/bin` exactly as a login shell
-would. Replacing a user-domain LaunchAgent? Boot it out first
-(`launchctl bootout user/<uid>/com.crucible.fast-lane-runner`), or both pollers share the inbox and state
-directory and one message can spawn two droids.
+would.
 
 ## Operate
 
