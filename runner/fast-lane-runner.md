@@ -21,8 +21,16 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
   Slack connector configured (the reply is posted through it). The default command runs `droid exec` with
   `--auto medium`: the reply posts through the Slack connector and runs `forward.py`, and `--auto low`
   refuses those writes, so every run would fail with "insufficient permission to proceed".
-- `~/crucible-agents/.workstream/bridge.json` with all four fields (the daemon plist points the runner at
-  it via `FAST_LANE_BRIDGE_JSON`; without that override the runner would read `~/.workstream/bridge.json`):
+- droid auth for non-interactive spawns. Every `/Library/LaunchDaemons` plist is world-readable (644), so
+  the daemon plist must never carry `FACTORY_API_KEY` or any token. Auth lives in mode-600 files under
+  `~/.factory/fast-lane/` (`api-key`, `api-base-url`) that a `~/.local/bin/droid` shim injects into the
+  environment at spawn — the same pattern `dev.crucibledx.droid-daemon` uses with its
+  `~/.config/droid/daemon.env` wrapper. Rotating the key is a Nazar credential change: ask him in the
+  fast-lane Slack thread (ts 1796051444.764389) with the exact steps and the file path, never the value;
+  the shim picks the new file up on the next spawn, no daemon restart needed.
+- `~/crucible-agents/.workstream/bridge.json` with all four fields (the daemon plist deliberately points
+  the runner at it via `FAST_LANE_BRIDGE_JSON` — the configuration's canonical home on the Mac mini;
+  without that override the runner would fall back to `~/.workstream/bridge.json`):
   ```json
   {
     "url": "https://<tundish worker host>",
