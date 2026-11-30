@@ -3,7 +3,14 @@ import {describe, expect, test} from 'bun:test'
 import {relayEnvelope} from '@domain/envelope'
 import type {RouteDecision} from '@domain/route'
 import {deliver} from '@application/deliver'
-import {INBOX_PREFIX, INBOX_TTL_SECONDS, inboxId, kvInboxStore} from '@infrastructure/inbox-store'
+import {
+  INBOX_LATEST_KEY,
+  INBOX_PREFIX,
+  INBOX_TTL_SECONDS,
+  inboxId,
+  kvInboxStore,
+  validInboxId,
+} from '@infrastructure/inbox-store'
 
 import worker from '../src/index'
 import {fakeDelivery, message, NOW_MS} from './support/delivery'
@@ -83,8 +90,60 @@ describe('/inbox', () => {
     expect(none.entries).toEqual([])
     expect(kv.calls.list).toHaveLength(listsBefore)
 
-    expect(kv.calls.put[0]?.options?.expirationTtl).toBe(INBOX_TTL_SECONDS)
-    expect(kv.calls.put[0]?.key.startsWith(INBOX_PREFIX)).toBe(true)
+    // Pointer first, then the entry: a failed pointer write can never strand a written entry.
+    expect(kv.calls.put.map((put) => put.key)).toEqual([
+      INBOX_LATEST_KEY,
+      INBOX_PREFIX + id2,
+      INBOX_LATEST_KEY,
+      INBOX_PREFIX + id1,
+      INBOX_LATEST_KEY,
+      INBOX_PREFIX + id3,
+    ])
+    expect(kv.calls.put.every((put) => put.options?.expirationTtl === INBOX_TTL_SECONDS)).toBe(true)
+  })
+
+  test('the inbox id grammar accepts every timestamp shape the Slack schema accepts', () => {
+    for (const ts of ['1.5', '1764092400.000100', '9999999999.999999999', '42.1']) {
+      expect(validInboxId(inboxId(NOW_MS, 'C000TEST', ts))).toBe(true)
+    }
+    for (const bad of ['1764092400.000100', 'not-an-id', `${NOW_MS}:C000TEST:1764092400.000100:extra`]) {
+      expect(validInboxId(bad)).toBe(false)
+    }
+  })
+
+  test('a failed pointer write strands nothing: no entry is written at all', async () => {
+    const kv = fakeKv()
+    const failingPointer = {
+      ...kv.kv,
+      put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+        if (key === INBOX_LATEST_KEY) throw new Error('fake KV put failure')
+        return kv.kv.put(key, value, options)
+      },
+    } as KVNamespace
+    const store = kvInboxStore(failingPointer)
+    await expect(store.put(id(NOW_MS), envelope())).rejects.toThrow('fake KV put failure')
+    expect(await kv.kv.get(INBOX_PREFIX + id(NOW_MS))).toBeNull()
+    expect(await kv.kv.get(INBOX_LATEST_KEY)).toBeNull()
+  })
+
+  test('a failed entry write leaves only the pointer: the next behind poll pays a list and stays correct', async () => {
+    const kv = fakeKv()
+    const failingEntry = {
+      ...kv.kv,
+      put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+        if (key !== INBOX_LATEST_KEY) throw new Error('fake KV put failure')
+        return kv.kv.put(key, value, options)
+      },
+    } as KVNamespace
+    await expect(kvInboxStore(failingEntry).put(id(NOW_MS), envelope())).rejects.toThrow('fake KV put failure')
+    expect(await kv.kv.get(INBOX_LATEST_KEY)).toBe(id(NOW_MS))
+
+    // A poller behind the pointer takes the list path (its cost), and the missing entry is simply absent.
+    const env = fakeEnv({}, {BRIDGE_KV: kv.kv})
+    const response = await get(env, id(NOW_MS - 1_000))
+    expect(response.status).toBe(200)
+    expect(((await response.json()) as {entries: unknown[]}).entries).toEqual([])
+    expect(kv.calls.list).toHaveLength(1)
   })
 
   test('a KV list failure → 500 list_failed, never a partial batch', async () => {

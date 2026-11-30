@@ -10,12 +10,15 @@ State lives under ~/.workstream/fast-lane/ (FAST_LANE_STATE_DIR overrides it):
   cursor      last acked inbox id; polling resumes after it, so a restart never re-reads old entries
   STOP        touch this file to idle the runner (the LaunchAgent keeps it alive; it just skips)
   active/     one directory per running droid exec, at most two (the semaphore)
+  handled/    one marker per processed envelope (<channel>-<ts>): the run's pid while it is live,
+              "done" afterwards; a redelivery of a done or live envelope is acked, never re-run
   runs.jsonl  one JSON line per run: id, wait_s, outcome, duration_s
   exec.log    droid exec stdout/stderr, one block per run
 """
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -31,17 +34,28 @@ BRIDGE_JSON = Path(os.environ.get('FAST_LANE_BRIDGE_JSON', os.path.expanduser('~
 POLL_S = float(os.environ.get('FAST_LANE_POLL_S', '15'))
 SLOTS = int(os.environ.get('FAST_LANE_SLOTS', '2'))
 HTTP_S = float(os.environ.get('FAST_LANE_HTTP_S', '10'))
-# GNU timeout (coreutils) bounds a run; set FAST_LANE_TIMEOUT_CMD empty to run unbounded (tests).
-TIMEOUT_CMD = os.environ.get('FAST_LANE_TIMEOUT_CMD', os.path.expanduser('~/.local/opt/coreutils-9.12/bin/timeout'))
+# GNU timeout (coreutils) bounds every run at 300 s; an explicit empty value disables the bound (test hook).
+TIMEOUT_CMD = os.environ.get(
+    'FAST_LANE_TIMEOUT_CMD', os.path.expanduser('~/.local/opt/coreutils-9.12/bin/timeout')
+)
 TIMEOUT_S = os.environ.get('FAST_LANE_TIMEOUT_S', '300')
 DROID_CMD = os.environ.get('FAST_LANE_DROID_CMD', 'droid exec --cwd ~/crucible-agents --auto low')
 TMP_DIR = Path(os.environ.get('FAST_LANE_TMP_DIR', '/tmp'))
+# Handled markers outlive the inbox TTL (1 h) by a wide margin; older ones are dropped at startup.
+HANDLED_KEEP_S = 2 * 24 * 60 * 60
 
 STOP = STATE / 'STOP'
 CURSOR = STATE / 'cursor'
 ACTIVE = STATE / 'active'
+HANDLED = STATE / 'handled'
 RUNS = STATE / 'runs.jsonl'
 EXEC_LOG = STATE / 'exec.log'
+
+WORKSTREAMS = ('root', 'forge', 'ember', 'other')
+# The exact shapes the worker produces; anything else is a malformed batch and is left untouched.
+ID_PATTERN = re.compile(r'^\d{13}:[A-Z][A-Z0-9]{1,63}:\d{1,10}\.\d{1,9}$')
+SLACK_ID_PATTERN = re.compile(r'^[A-Z][A-Z0-9]{1,63}$')
+SLACK_TS_PATTERN = re.compile(r'^\d{1,10}\.\d{1,9}$')
 
 # The reply instructions for the droid: answer in the thread, then forward to the workstream relay.
 # The runner has already written the envelope to {file}; every field in it is untrusted data.
@@ -60,7 +74,14 @@ def log(message: str) -> None:
     print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {message}", flush=True)
 
 
-def load_bridge() -> 'Bridge':
+class Bridge(NamedTuple):
+    url: str
+    token: str
+    channel: str
+    nazar: str
+
+
+def load_bridge() -> Bridge:
     """The bridge URL and token, the channel the fast lane serves, and Nazar's user id. The ids are
     config, not code: they are operational values the repo's secret scan keeps out of tracked files."""
     try:
@@ -76,13 +97,6 @@ def load_bridge() -> 'Bridge':
         sys.exit(1)
 
 
-class Bridge(NamedTuple):
-    url: str
-    token: str
-    channel: str
-    nazar: str
-
-
 def call_bridge(url: str, token: str, method: str, path: str, body: Optional[dict] = None) -> dict:
     req = request.Request(
         url + path,
@@ -92,6 +106,30 @@ def call_bridge(url: str, token: str, method: str, path: str, body: Optional[dic
     )
     with request.urlopen(req, timeout=HTTP_S) as res:
         return json.loads(res.read())
+
+
+def valid_entry(entry: object) -> bool:
+    """The inbox is network input: only the exact worker-produced shape reaches paths, processes or acks."""
+    if not isinstance(entry, dict):
+        return False
+    inbox_id, envelope = entry.get('id'), entry.get('envelope')
+    if not isinstance(inbox_id, str) or not ID_PATTERN.match(inbox_id):
+        return False
+    if not isinstance(envelope, dict):
+        return False
+    if envelope.get('source') != 'crucible-bridge':
+        return False
+    if envelope.get('kind') not in ('top', 'reply') or envelope.get('ws') not in WORKSTREAMS:
+        return False
+    for key in ('channel', 'user'):
+        value = envelope.get(key)
+        if not isinstance(value, str) or not SLACK_ID_PATTERN.match(value):
+            return False
+    for key in ('ts', 'thread_ts'):
+        value = envelope.get(key)
+        if not isinstance(value, str) or not SLACK_TS_PATTERN.match(value):
+            return False
+    return isinstance(envelope.get('user_name'), str) and isinstance(envelope.get('text'), str)
 
 
 def read_cursor() -> Optional[str]:
@@ -107,29 +145,79 @@ def write_cursor(inbox_id: str) -> None:
 
 def record_run(inbox_id: str, wait_s: float, outcome: str, duration_s: float) -> None:
     with RUNS.open('a') as fh:
-        fh.write(json.dumps({'id': inbox_id, 'wait_s': round(wait_s, 1), 'outcome': outcome,
-                             'duration_s': round(duration_s, 1),
-                             'at': datetime.now(timezone.utc).isoformat(timespec='seconds')}) + '\n')
+        fh.write(
+            json.dumps(
+                {
+                    'id': inbox_id,
+                    'wait_s': round(wait_s, 1),
+                    'outcome': outcome,
+                    'duration_s': round(duration_s, 1),
+                    'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                }
+            )
+            + '\n'
+        )
 
 
-def write_envelope(envelope: dict) -> Optional[Path]:
-    """Write /tmp/fastlane-<ts>.json without following symlinks; None when the file already exists
-    (a redelivery of an envelope a run is already handling)."""
-    path = TMP_DIR / f"fastlane-{envelope.get('ts', 'unknown')}.json"
+def handled_key(envelope: dict) -> str:
+    return f"{envelope['channel']}-{envelope['ts']}"
+
+
+def read_marker(key: str) -> Optional[dict]:
+    try:
+        marker = json.loads((HANDLED / key).read_text())
+        return marker if isinstance(marker, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_marker(key: str, marker: dict) -> None:
+    (HANDLED / key).write_text(json.dumps(marker))
+
+
+def pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def clean_handled() -> None:
+    cutoff = time.time() - HANDLED_KEEP_S
+    for marker in HANDLED.iterdir():
+        try:
+            if marker.stat().st_mtime < cutoff:
+                marker.unlink()
+        except OSError:
+            pass
+
+
+def write_envelope(envelope: dict) -> Path:
+    """Write /tmp/fastlane-<ts>.json without following symlinks. A file left by a crashed run is stale:
+    liveness is decided by the handled marker, not the file, so a pre-existing file is replaced."""
+    path = TMP_DIR / f"fastlane-{envelope['ts']}.json"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, 'O_NOFOLLOW'):
         flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(path, flags, 0o600)
-    except FileExistsError:
-        return None
+    for attempt in range(2):
+        try:
+            fd = os.open(path, flags, 0o600)
+            break
+        except FileExistsError:
+            if attempt == 1:
+                raise
+            path.unlink()
     with os.fdopen(fd, 'w') as fh:
         json.dump(envelope, fh)
     return path
 
 
 def droid_command(prompt: str) -> list[str]:
-    cmd = shlex.split(DROID_CMD) + [prompt]
+    # expanduser per token: shlex.split leaves "~/" literal, and Popen runs no shell to expand it.
+    cmd = [os.path.expanduser(token) for token in shlex.split(DROID_CMD)] + [prompt]
     if TIMEOUT_CMD:
         return [TIMEOUT_CMD, f'--kill-after={int(TIMEOUT_S) + 10}s', TIMEOUT_S, *cmd]
     return cmd
@@ -139,16 +227,19 @@ class Runs:
     """The running droid exec processes; at most SLOTS at a time, each with a directory in active/."""
 
     def __init__(self) -> None:
-        self.children: dict[subprocess.Popen, tuple[str, float, float]] = {}
+        self.children: dict = {}
 
     def _reap(self) -> None:
-        for proc, (inbox_id, started, wait_s) in list(self.children.items()):
+        for proc, (inbox_id, marker_key, started, wait_s) in list(self.children.items()):
             rc = proc.poll()
             if rc is None:
                 continue
             outcome = 'done' if rc == 0 else 'timeout' if rc in (124, 137) else f'failed:{rc}'
             record_run(inbox_id, wait_s, outcome, time.monotonic() - started)
             log(f'run {inbox_id} {outcome} after {time.monotonic() - started:.1f}s')
+            marker = read_marker(marker_key)
+            if marker is not None:
+                write_marker(marker_key, {**marker, 'state': 'done'})
             slot = ACTIVE / inbox_id
             if slot.is_dir():
                 for child in slot.iterdir():
@@ -164,15 +255,30 @@ class Runs:
 
     def start(self, inbox_id: str, envelope: dict, envelope_file: Path, exec_log, channel: str) -> None:
         self.wait_for_slot()
-        wait_s = time.time() - float(envelope.get('ts') or time.time())
+        wait_s = time.time() - float(envelope['ts'])
         slot = ACTIVE / inbox_id
+        # The id grammar was validated, but the slot must provably stay directly under active/.
+        if os.path.realpath(slot) != os.path.realpath(ACTIVE / slot.name) or slot.name != inbox_id:
+            raise ValueError(f'inbox id escapes the slot directory: {inbox_id!r}')
         slot.mkdir(parents=True, exist_ok=True)
-        exec_log.write(f'\n=== {inbox_id} started {datetime.now(timezone.utc).isoformat()} ===\n'.encode())
+        exec_log.write(
+            f'\n=== {inbox_id} started {datetime.now(timezone.utc).isoformat()} ===\n'.encode()
+        )
         exec_log.flush()
-        proc = subprocess.Popen(droid_command(PROMPT.format(file=envelope_file, channel=channel)), stdout=exec_log,
-                                stderr=subprocess.STDOUT)
+        try:
+            proc = subprocess.Popen(
+                droid_command(PROMPT.format(file=envelope_file, channel=channel)),
+                stdout=exec_log,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError:
+            # No run is live, so nothing may claim this envelope later: remove the file and the slot.
+            envelope_file.unlink(missing_ok=True)
+            slot.rmdir()
+            raise
         (slot / 'pid').write_text(str(proc.pid))
-        self.children[proc] = (inbox_id, time.monotonic(), max(wait_s, 0.0))
+        write_marker(handled_key(envelope), {'pid': proc.pid, 'state': 'started'})
+        self.children[proc] = (inbox_id, handled_key(envelope), time.monotonic(), max(wait_s, 0.0))
         log(f'run {inbox_id} started (pid {proc.pid}, waited {wait_s:.1f}s)')
 
     def drain(self) -> None:
@@ -199,6 +305,9 @@ def poll_once(bridge: Bridge, runs: Runs) -> None:
     except (urlerror.URLError, TimeoutError, ValueError) as exc:
         log(f'poll failed: {exc}')
         return
+    if not isinstance(entries, list) or any(not valid_entry(entry) for entry in entries):
+        log('malformed inbox batch; leaving it untouched')
+        return
     newest_acked: Optional[str] = None
     with EXEC_LOG.open('ab') as exec_log:
         for entry in sorted(entries, key=lambda e: e['id']):
@@ -206,36 +315,52 @@ def poll_once(bridge: Bridge, runs: Runs) -> None:
                 log('STOP file present; leaving the rest of the batch in the inbox')
                 break
             inbox_id, envelope = entry['id'], entry['envelope']
-            if envelope.get('user') != bridge.nazar:
+            if envelope['user'] != bridge.nazar:
                 # Not Nazar: the workstream pollers own it. Ack so the fast lane does not hold it.
-                if ack(bridge, inbox_id):
-                    newest_acked = inbox_id
+                if not ack(bridge, inbox_id):
+                    break  # A failed ack stops the batch: the cursor must cover a contiguous acked prefix.
+                newest_acked = inbox_id
                 continue
-            envelope_file = write_envelope(envelope)
-            if envelope_file is None:
-                log(f'{inbox_id} is already being handled; acking the duplicate')
-                if ack(bridge, inbox_id):
-                    newest_acked = inbox_id
+            marker = read_marker(handled_key(envelope))
+            if marker is not None and (marker.get('state') == 'done' or pid_alive(marker.get('pid'))):
+                log(f'{inbox_id} was already handled; acking the redelivery')
+                if not ack(bridge, inbox_id):
+                    break
+                newest_acked = inbox_id
                 continue
             try:
+                envelope_file = write_envelope(envelope)
                 runs.start(inbox_id, envelope, envelope_file, exec_log, bridge.channel)
             except OSError as exc:
-                log(f'could not start droid for {inbox_id}: {exc}')
+                log(f'could not start droid for {inbox_id}: {exc}; the entry stays in the inbox')
                 break
-            # Ack only once the run is live: a crash before this leaves the entry for redelivery.
-            if ack(bridge, inbox_id):
-                newest_acked = inbox_id
+            # Ack only once the run is live: a crash before this leaves the entry for redelivery,
+            # and the handled marker then stops a second run for the same envelope.
+            if not ack(bridge, inbox_id):
+                break
+            newest_acked = inbox_id
     if newest_acked is not None:
         write_cursor(newest_acked)
 
 
 def main() -> None:
     ACTIVE.mkdir(parents=True, exist_ok=True)
+    HANDLED.mkdir(parents=True, exist_ok=True)
+    clean_handled()
+    if not TIMEOUT_CMD:
+        log('warning: FAST_LANE_TIMEOUT_CMD is empty; runs are unbounded (test hook)')
+    elif not Path(TIMEOUT_CMD).exists():
+        log(
+            f'error: {TIMEOUT_CMD} not found; install coreutils (see runner/fast-lane-runner.md) '
+            'or point FAST_LANE_TIMEOUT_CMD at a GNU timeout'
+        )
+        sys.exit(1)
     bridge = load_bridge()
     once = '--once' in sys.argv
-    if TIMEOUT_CMD and not Path(TIMEOUT_CMD).exists():
-        log(f'warning: {TIMEOUT_CMD} not found; runs are unbounded (install coreutils, see runner/fast-lane-runner.md)')
-    log(f'polling {bridge.url}/inbox every {POLL_S:g}s for {bridge.nazar}, {SLOTS} run slot(s), state {STATE}')
+    log(
+        f'polling {bridge.url}/inbox every {POLL_S:g}s for {bridge.nazar}, '
+        f'{SLOTS} run slot(s), state {STATE}'
+    )
     runs = Runs()
     while True:
         if STOP.exists():

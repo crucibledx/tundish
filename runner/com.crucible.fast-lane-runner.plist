@@ -9,6 +9,11 @@
 		<string>/usr/bin/python3</string>
 		<string>/Users/smith/crucible-agents/tundish/runner/fast-lane-runner.py</string>
 	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/Users/smith/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+	</dict>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>

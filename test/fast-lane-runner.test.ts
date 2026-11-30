@@ -1,4 +1,4 @@
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, describe, expect, test} from 'bun:test'
@@ -63,10 +63,12 @@ describe('fast-lane runner', () => {
   let dir: string
   let server: ReturnType<typeof Bun.serve>
   let requests: Request[]
+  let acksToFail: number
 
   const setup = (entries: unknown[], env: Record<string, string> = {}) => {
     dir = mkdtempSync(join(tmpdir(), 'fast-lane-test-'))
     requests = []
+    acksToFail = 0
     server = Bun.serve({
       port: 0,
       fetch: async (req) => {
@@ -78,7 +80,13 @@ describe('fast-lane runner', () => {
           body: req.method === 'POST' ? await req.text() : '',
         })
         if (url.pathname === '/inbox' && req.method === 'GET') return Response.json({ok: true, entries})
-        if (url.pathname === '/inbox/ack' && req.method === 'POST') return Response.json({ok: true})
+        if (url.pathname === '/inbox/ack' && req.method === 'POST') {
+          if (acksToFail > 0) {
+            acksToFail -= 1
+            return new Response('{}', {status: 500})
+          }
+          return Response.json({ok: true})
+        }
         return new Response('not found', {status: 404})
       },
     })
@@ -95,6 +103,9 @@ describe('fast-lane runner', () => {
     return {
       state,
       droidState,
+      failAcks: (n: number) => {
+        acksToFail = n
+      },
       env: {
         ...process.env,
         FAST_LANE_STATE_DIR: state,
@@ -108,7 +119,7 @@ describe('fast-lane runner', () => {
     }
   }
 
-  const runOnce = async (env: Record<string, string>) => {
+  const runOnceRaw = async (env: Record<string, string>) => {
     mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
     // Async spawn: a synchronous spawn would block the event loop and starve the stub server.
     const proc = Bun.spawn(['/usr/bin/python3', RUNNER, '--once'], {env, stdout: 'pipe', stderr: 'pipe'})
@@ -117,6 +128,11 @@ describe('fast-lane runner', () => {
       new Response(proc.stderr).text(),
       proc.exited,
     ])
+    return {stdout, stderr, exitCode}
+  }
+
+  const runOnce = async (env: Record<string, string>) => {
+    const {stdout, stderr, exitCode} = await runOnceRaw(env)
     expect(stderr).toBe('')
     expect(exitCode).toBe(0)
     return stdout
@@ -185,12 +201,118 @@ describe('fast-lane runner', () => {
     expect(existsSync(join(state, 'cursor'))).toBe(false)
   })
 
-  test('an acked duplicate (envelope file already exists) spawns no second run', async () => {
+  test('an acked duplicate (already handled) spawns no second run', async () => {
     const first = entry(1764092400000, NAZAR)
     const {env, droidState} = setup([first, first])
     await runOnce(env)
     const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
     expect(counter.runs).toBe(1)
     expect(requests.filter((r) => r.method === 'POST')).toHaveLength(2)
+  })
+
+  test('a droid that cannot be spawned loses nothing: no ack, no cursor, no leftover file', async () => {
+    const entries = [entry(1764092400000, NAZAR)]
+    const {env, state} = setup(entries, {FAST_LANE_DROID_CMD: '/nonexistent/droid-binary'})
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('could not start droid')
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+    expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
+    expect(readdirSync(join(state, 'active'))).toEqual([])
+  })
+
+  test('a stale pre-existing envelope file is replaced, never treated as a live run', async () => {
+    const first = entry(1764092400000, NAZAR)
+    const {env, droidState} = setup([first])
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    writeFileSync(join(env.FAST_LANE_TMP_DIR as string, `fastlane-${first.envelope.ts}.json`), '{"stale": true}')
+
+    await runOnce(env)
+
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    const seen = readFileSync(join(droidState, 'envelopes.jsonl'), 'utf8').trim().split('\n')
+    expect(JSON.parse(seen[0] ?? '').user).toBe(NAZAR)
+  })
+
+  test('a redelivery after a crash between spawn and ack is acked from the handled marker, never re-run', async () => {
+    const first = entry(1764092400000, NAZAR)
+    const {env, state, droidState, failAcks} = setup([first])
+    failAcks(1) // the crash window: the run is live but the ack fails, so the entry comes back
+    await runOnce(env)
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+
+    await runOnce(env) // the redelivery: the marker says the envelope was handled
+    expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
+    expect(readFileSync(join(state, 'cursor'), 'utf8').trim()).toBe(first.id)
+  })
+
+  const malformed: [string, unknown][] = [
+    ['a traversal id', {...entry(1764092400000, NAZAR), id: '../../../etc/passwd'}],
+    ['an absolute id', {...entry(1764092400000, NAZAR), id: '/tmp/evil'}],
+    [
+      'a malformed envelope timestamp',
+      {...entry(1764092400000, NAZAR), envelope: {...entry(1764092400000, NAZAR).envelope, ts: 'not-a-ts'}},
+    ],
+    [
+      'a wrong source',
+      {...entry(1764092400000, NAZAR), envelope: {...entry(1764092400000, NAZAR).envelope, source: 'evil'}},
+    ],
+  ]
+  test.each(malformed)('a batch with %s is rejected without side effects', async (_name, bad) => {
+    const {env, state, droidState} = setup([bad])
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('malformed inbox batch')
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+    expect(existsSync(join(droidState, 'counter.json'))).toBe(false)
+    expect(readdirSync(join(state, 'active'))).toEqual([])
+  })
+
+  test('the cursor covers only a contiguous acked prefix: a failed ack stops the batch', async () => {
+    const entries = [entry(1764092400000, 'U000TESTSOMEONE'), entry(1764092401000, NAZAR)]
+    const {env, state, droidState, failAcks} = setup(entries)
+    failAcks(1) // the first entry's ack fails; the second entry must not be processed behind it
+    await runOnce(env)
+
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+    expect(existsSync(join(state, 'cursor'))).toBe(false)
+    expect(existsSync(join(droidState, 'counter.json'))).toBe(false)
+  })
+
+  test('a missing GNU timeout refuses to start rather than run unbounded', async () => {
+    const {env} = setup([entry(1764092400000, NAZAR)], {FAST_LANE_TIMEOUT_CMD: '/nonexistent/timeout'})
+    const {stdout, exitCode} = await runOnceRaw(env)
+
+    expect(exitCode).toBe(1)
+    expect(stdout).toContain('/nonexistent/timeout not found')
+    expect(requests).toHaveLength(0)
+  })
+
+  test('the default droid command is tilde-free and the plist sets PATH for launchd', async () => {
+    const script = [
+      'import importlib.util, json',
+      `spec = importlib.util.spec_from_file_location('flr', ${JSON.stringify(RUNNER)})`,
+      'm = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(m)',
+      'print(json.dumps(m.droid_command("PROMPT")))',
+    ].join('\n')
+    const env: Record<string, string | undefined> = {...process.env, FAST_LANE_TIMEOUT_CMD: ''}
+    delete env.FAST_LANE_DROID_CMD
+    const proc = Bun.spawn(['/usr/bin/python3', '-c', script], {env, stdout: 'pipe', stderr: 'pipe'})
+    const [stdout, , exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    expect(exitCode).toBe(0)
+    const cmd = JSON.parse(stdout) as string[]
+    expect(cmd.some((token) => token.includes('~'))).toBe(false)
+    expect(cmd[cmd.length - 1]).toBe('PROMPT')
+
+    const plist = readFileSync(join(import.meta.dir, '..', 'runner', 'com.crucible.fast-lane-runner.plist'), 'utf8')
+    expect(plist).toContain('<key>PATH</key>')
   })
 })

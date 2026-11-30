@@ -229,8 +229,9 @@ describe('POST /slack/events', () => {
     test('a failing write is logged as kv_limit and the request still returns 200', async () => {
       const kv = fakeKv({put: true})
       expect((await send(messagePayload(), kv)).status).toBe(200)
-      // All four writes are attempted: the record, the thread claim, and the inbox entry with its pointer.
-      expect(kv.calls.put).toHaveLength(4)
+      // The record, the thread claim and the inbox's latest pointer are attempted; the pointer fails first,
+      // so the entry write behind it is never reached.
+      expect(kv.calls.put).toHaveLength(3)
       expect(logged()).toEqual([
         {...FIELDS, outcome: 'kv_limit'},
         {...FIELDS, outcome: 'kv_limit'},

@@ -8,12 +8,23 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
 ## What it needs
 
 - macOS with the system `python3` (3.9+; stdlib only, nothing to install for Python itself).
-- GNU `timeout` (coreutils) at `~/.local/opt/coreutils-9.12/bin/timeout` to bound a run at 300 s.
-  `brew install coreutils` provides it; without it the runner logs a warning and runs unbounded.
-- `droid` on the PATH of the user running the agent, with the Slack connector configured (the reply is posted
-  through it).
-- `~/.workstream/bridge.json` with `{"url": "https://<tundish worker host>", "token": "<BRIDGE_TOKEN>"}` —
-  the same token the worker checks on `/inbox` and `/inbox/ack`.
+- GNU `timeout` (coreutils) at `~/.local/opt/coreutils-9.12/bin/timeout` to bound every run at 300 s.
+  `brew install coreutils` provides it; without it the runner refuses to start (an unbounded droid could
+  hold both run slots forever). `FAST_LANE_TIMEOUT_CMD` points at a different GNU timeout if needed.
+- `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
+  Slack connector configured (the reply is posted through it).
+- `~/.workstream/bridge.json` with all four fields:
+  ```json
+  {
+    "url": "https://<tundish worker host>",
+    "token": "<BRIDGE_TOKEN>",
+    "channel": "<#crucible-work channel id>",
+    "nazar": "<Nazar's Slack user id>"
+  }
+  ```
+  `token` is the same value the worker checks on `/inbox` and `/inbox/ack`; `channel` and `nazar` select which
+  envelopes the fast lane runs (only Nazar's) and which channel the reply prompt checks. The ids are config,
+  not code, so the repo's secret scan never sees them.
 - `~/crucible-agents/.workstream/reports/root/forward.py` (Root's relay forwarder) and the workstream state
   files the reply prompt reads.
 

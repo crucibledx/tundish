@@ -434,19 +434,20 @@ and the Worker filters.
 
 | Resource | Free limit | Expected use per day |
 |----------|------------|----------------------|
-| Worker requests | 100,000 | ~1,100 (700 events, 144 cron runs, ~150 ledger polls, claims, ~50 Root reservations) |
+| Worker requests | 100,000 | ~7,000 (700 events, 144 cron runs, ~150 ledger polls, claims, ~50 Root reservations, ~5,900 fast-lane polls and acks) |
 | CPU per request | 10 ms | ~1-3 ms: one HMAC and one JSON parse; network waits do not count |
 | Subrequests per request | 50 | ≤ ~12 per event; ≤ ~36 per cron run (8 entries) |
 | Cron triggers per account | 5 | 1 |
 | KV reads | 100,000 | ~6,400 (5,760 fast-lane polls on the `inbox:latest` pointer, dedupe and thread lookups) |
-| KV writes | 1,000 | ~500 (2 inbox keys and 1 record per message, 1 more per top-level, 1 per claim, rare pending and alerts) |
+| KV writes | 1,000 | ~700 (1 record and 2 inbox keys per message, 1 more per top-level, 1 per claim, rare pending and alerts) |
 | Durable Object requests | 100,000 | ~250 (1 reservation per delivery, bridge and Root) |
 | Durable Object rows written | 100,000 | ~500 (1 per reservation, plus deletes of past hours) |
 | KV lists | 1,000 | ~450 (144 cron, ~150 ledger polls, ~200 fast-lane lists while behind) |
 | KV storage | 1 GB | under 5 MB (records under 1 KB, 35-day TTL) |
 
-KV writes are the first limit, at about 600 human messages a day; past it the bridge still delivers (dedupe and ledger are
-lost and logged as `kv_limit`). KV lists come next. The fix for both is Workers Paid ($5 a month). The real cost driver
+KV writes are the first limit, at about 300 human messages a day (each costs 3 writes with the inbox, plus the
+top-level thread claim); past it the bridge still delivers (dedupe, ledger and inbox pickup are lost and logged as
+`kv_limit`). KV lists come next. The fix for both is Workers Paid ($5 a month). The real cost driver
 is outside Cloudflare: every delivered message is a workstream model turn, bounded per workstream by D8.
 
 ## Open questions

@@ -24,17 +24,21 @@ export type InboxStore = {
 /** `<ms>:<channel>:<ts>`: unique per message, and it sorts by arrival time until the year 2286. */
 export const inboxId = (nowMs: number, channel: string, ts: string): string => `${nowMs}:${channel}:${ts}`
 
-/** Boundary input on /inbox?since= and /inbox/ack: only this exact shape reaches the store. */
-const ID_PATTERN = /^\d{13}:[A-Z0-9]+:\d{10}\.\d{6}$/
+/**
+ * Boundary input on /inbox?since= and /inbox/ack: only ids inboxId can produce from a schema-valid Slack
+ * event reach the store (channel and ts shapes mirror the slack-event schema, the 13-digit ms prefix is ours).
+ */
+const ID_PATTERN = /^\d{13}:[A-Z][A-Z0-9]{1,63}:\d{1,10}\.\d{1,9}$/
 export const validInboxId = (id: string): boolean => ID_PATTERN.test(id)
 
 export function kvInboxStore(kv: KVNamespace): InboxStore {
   return {
     put: async (id, envelope) => {
-      await Promise.all([
-        kv.put(INBOX_PREFIX + id, JSON.stringify(envelope), {expirationTtl: INBOX_TTL_SECONDS}),
-        kv.put(INBOX_LATEST_KEY, id, {expirationTtl: INBOX_TTL_SECONDS}),
-      ])
+      // Pointer first: if it fails, no entry exists that a caught-up poller could never see. If the entry
+      // write then fails, the pointer is merely ahead of the inbox — polls pay a list until the pointer
+      // expires, but nothing is stranded (the envelope was already relayed; this is the pickup copy).
+      await kv.put(INBOX_LATEST_KEY, id, {expirationTtl: INBOX_TTL_SECONDS})
+      await kv.put(INBOX_PREFIX + id, JSON.stringify(envelope), {expirationTtl: INBOX_TTL_SECONDS})
     },
     latest: () => kv.get(INBOX_LATEST_KEY),
     list: async (since) => {
