@@ -60,7 +60,11 @@ path = re.search(r'\\S*fastlane-\\S+\\.json', sys.argv[-1]).group(0)
 with open(os.path.join(state, 'envelopes.jsonl'), 'a') as fh:
     fh.write(open(path).read().strip() + '\\n')
 json.dump(
-    {'auth': os.environ.get('FAST_LANE_TEST_AUTH'), 'quoted': os.environ.get('FAST_LANE_TEST_QUOTED')},
+    {
+        'auth': os.environ.get('FAST_LANE_TEST_AUTH'),
+        'quoted': os.environ.get('FAST_LANE_TEST_QUOTED'),
+        'rejected': os.environ.get('FAST_LANE_TEST_REJECTED'),
+    },
     open(os.path.join(state, 'child-env.json'), 'w'),
 )
 time.sleep(float(os.environ.get('FAKE_DROID_SLEEP', '0.3')))
@@ -723,7 +727,8 @@ describe('fast-lane runner', () => {
       daemonEnv,
       [
         'FAST_LANE_TEST_AUTH=$(touch /tmp/fast-lane-pwned)',
-        "FAST_LANE_TEST_QUOTED='$FACTORY_API_KEY'",
+        "FAST_LANE_TEST_REJECTED='$FACTORY_API_KEY'",
+        "FAST_LANE_TEST_REJECTED='foo''bar'",
         'FAST_LANE_TEST_QUOTED=plain-static',
       ].join('\n'),
     )
@@ -733,7 +738,9 @@ describe('fast-lane runner', () => {
 
     const childEnv = JSON.parse(readFileSync(join(droidState, 'child-env.json'), 'utf8'))
     expect(childEnv.auth).toBe('inherited-wins')
-    // Quoting does not rescue expansion syntax, and a skipped line does not abort parsing.
+    // Rejected values never reach the child on their own key: neither expansion syntax nor
+    // concatenated quoting, quoted or not. A skipped line does not abort parsing.
+    expect(childEnv.rejected).toBeNull()
     expect(childEnv.quoted).toBe('plain-static')
     expect(existsSync('/tmp/fast-lane-pwned')).toBe(false)
   })
