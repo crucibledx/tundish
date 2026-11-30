@@ -1,6 +1,6 @@
 import type {BridgeConfig, ConfigResult} from '@domain/config'
 import {messageRecord, recordKey} from '@domain/message-record'
-import {route} from '@domain/route'
+import {channelRoute, route} from '@domain/route'
 import {
   filterMessage,
   type HumanMessage,
@@ -66,18 +66,21 @@ function threadRoot(message: HumanMessage): string {
   return message.thread_ts ?? message.ts
 }
 
-/** A failed read routes by channel like an unclaimed thread (AC-24); the loss is logged, not thrown. */
+/**
+ * A reply's claim, told apart from a failed read: an unclaimed thread still routes (a directive included), a failed
+ * read routes by channel (AC-24, design step 7); the loss is logged, not thrown.
+ */
 async function threadOwner(
   message: HumanMessage,
   {threads, log}: Pick<SlackEventDeps, 'threads' | 'log'>,
   fields: LogFields,
-): Promise<Workstream | undefined> {
-  if (messageKind(message) !== MESSAGE_KINDS.REPLY) return undefined
+): Promise<{claimed: Workstream | undefined; failed: boolean}> {
+  if (messageKind(message) !== MESSAGE_KINDS.REPLY) return {claimed: undefined, failed: false}
   try {
-    return await threads.get(message.channel, threadRoot(message))
+    return {claimed: await threads.get(message.channel, threadRoot(message)), failed: false}
   } catch {
     log({...fields, outcome: OUTCOMES.KV_LIMIT})
-    return undefined
+    return {claimed: undefined, failed: true}
   }
 }
 
@@ -111,8 +114,10 @@ async function recordMessage(
   }
 
   const connected = new Set(Object.keys(config.relayUrls) as Workstream[])
-  const claimed = await threadOwner(message, {threads, log}, fields)
-  const decision = route(message, config.channelMap, claimed, connected, payload.botUserId)
+  const lookup = await threadOwner(message, {threads, log}, fields)
+  const decision = lookup.failed
+    ? channelRoute(message, config.channelMap)
+    : route(message, config.channelMap, lookup.claimed, connected, payload.botUserId)
 
   // A failed record write loses only dedupe and the ledger line; the thread claim below is an independent key.
   let recorded = false

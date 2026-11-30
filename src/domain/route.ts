@@ -4,6 +4,13 @@ import {type Workstream, WORKSTREAMS} from './workstreams'
 export const ROUTE_VIAS = {PREFIX: 'prefix', MENTION: 'mention', THREAD: 'thread', CHANNEL: 'channel'} as const
 export type RouteVia = (typeof ROUTE_VIAS)[keyof typeof ROUTE_VIAS]
 
+/** The channel fallback, also the decision when a reply's thread-map read fails (AC-24, design step 7). */
+export function channelRoute(message: HumanMessage, channelMap: Record<string, Workstream>): RouteDecision {
+  const channelWs = channelMap[message.channel]
+  if (channelWs === undefined) throw new Error('route called for a channel the filter did not map')
+  return {ws: channelWs, kind: messageKind(message), via: ROUTE_VIAS.CHANNEL}
+}
+
 export type RouteDecision = {
   ws: Workstream
   kind: MessageKind
@@ -50,7 +57,5 @@ export function route(
     if (connected.has(claimed)) return {ws: claimed, kind, via: ROUTE_VIAS.THREAD, unconnected}
     unconnected = unconnected ?? claimed
   }
-  const channelWs = channelMap[message.channel]
-  if (channelWs === undefined) throw new Error('route called for a channel the filter did not map')
-  return {ws: channelWs, kind, via: ROUTE_VIAS.CHANNEL, unconnected}
+  return {...channelRoute(message, channelMap), unconnected}
 }

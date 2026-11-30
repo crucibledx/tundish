@@ -412,6 +412,17 @@ describe('POST /slack/events', () => {
       expect(kv.calls.put).toHaveLength(1)
     })
 
+    test('a failed claim read routes a directive-bearing reply by channel', async () => {
+      const kv = fakeKv({get: true})
+      expect((await send(messagePayload({...REPLY, text: 'forge: hello'}), kv)).status).toBe(200)
+      expect(logged()).toEqual([
+        {...FIELDS, ts: REPLY.ts, outcome: 'kv_limit'},
+        {...FIELDS, ts: REPLY.ts, outcome: 'kv_limit'},
+        {...FIELDS, ts: REPLY.ts, outcome: 'recorded', ws: 'root', via: 'channel'},
+      ])
+      expect(kv.calls.put[0]?.options?.metadata).toMatchObject({ws: 'root', via: 'channel'})
+    })
+
     test('a failed claim write logs kv_limit and still records the message', async () => {
       const kv = fakeKv()
       const failingClaimWrites = {
