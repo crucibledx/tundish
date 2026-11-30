@@ -233,6 +233,26 @@ describe('pending cron (AC-31)', () => {
     expect(fake.kv.calls.delete).toEqual([KEY(TOP.ts)])
   })
 
+  test('a legacy ack is skipped when its marker cannot be persisted first (D1, no duplicate after a failed delete)', async () => {
+    const fake = fakeDelivery()
+    restore = fake.restore
+    await seed(fake, TOP.ts, TOP)
+    const failingUpdate = {
+      ...fake.deps.pending,
+      update: () => Promise.reject(new Error('fake KV put failure')),
+    }
+    fake.deps.pending = failingUpdate
+
+    await retryPending(fake.deps)
+
+    expect(relayPosts(fake.network.calls)).toHaveLength(1)
+    const texts = slackCalls(fake.network.calls).map((call) => call.body?.text)
+    expect(texts.some((text) => typeof text === 'string' && text.startsWith('Got it, routed to '))).toBe(false)
+    expect(fake.logs.filter((line) => line.outcome === 'kv_limit')).toHaveLength(1)
+    // The delivery itself is unaffected: the entry is deleted as usual.
+    expect(fake.kv.calls.delete).toEqual([KEY(TOP.ts)])
+  })
+
   test('the cron never follows a redirect either: the 302 gives up at once', async () => {
     const fake = fakeDelivery({
       fetch: (call) =>
