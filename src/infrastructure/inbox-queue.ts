@@ -3,7 +3,7 @@ import {DurableObject} from 'cloudflare:workers'
 import type {Envelope} from '@domain/envelope'
 
 import type {Env} from './env'
-import {INBOX_PAGE_SIZE, INBOX_TTL_SECONDS, type InboxEntry} from './inbox-store'
+import {INBOX_PAGE_SIZE, INBOX_TTL_SECONDS, type InboxEntry, inboxId} from './inbox-store'
 
 /**
  * The rows behind the inbox; the Durable Object adapts its SQLite storage to this, tests use the
@@ -15,14 +15,25 @@ export type InboxRows = {
   after(since: string | undefined, limit: number): {id: string; envelope: string}[]
   remove(id: string): void
   removeBefore(createdMs: number): void
+  /** The largest id stored; the high-water mark putCall allocates from. */
+  maxId(): string | undefined
 }
 
-/** The arrival time is the id's 13-digit prefix, so expiry needs no separate clock at write time. */
-const createdMsOf = (id: string): number => Number(id.slice(0, id.indexOf(':')))
-
-export function putCall(rows: InboxRows, id: string, envelope: string, nowMs: number): void {
+/**
+ * Allocates the entry id inside the object. Callers race their writes in from concurrent requests, so
+ * an id taken from a caller's clock could land after a later id was already listed and acked, and the
+ * runner's cursor would hide it forever. Allocating here, where every call is serialized, keeps the
+ * id order identical to the insertion order; the id's 13-digit prefix stays the (allocation) time the
+ * expiry sweep reads back.
+ */
+export function putCall(rows: InboxRows, channel: string, ts: string, envelope: string, nowMs: number): string {
   rows.removeBefore(nowMs - INBOX_TTL_SECONDS * 1000)
-  rows.upsert(id, envelope, createdMsOf(id))
+  const top = rows.maxId()
+  let ms = nowMs
+  if (top !== undefined && inboxId(ms, channel, ts) <= top) ms = Number(top.slice(0, top.indexOf(':'))) + 1
+  const id = inboxId(ms, channel, ts)
+  rows.upsert(id, envelope, ms)
+  return id
 }
 
 export function listCall(rows: InboxRows, since: string | undefined, nowMs: number): InboxEntry[] {
@@ -51,6 +62,7 @@ export function memoryInboxRows(): InboxRows {
     removeBefore: (createdMs) => {
       for (const [id, entry] of [...entries]) if (entry.createdMs < createdMs) entries.delete(id)
     },
+    maxId: () => [...entries.keys()].sort().at(-1),
   }
 }
 
@@ -85,6 +97,7 @@ function sqlInboxRows(sql: SqlStorage): InboxRows {
     removeBefore: (createdMs) => {
       sql.exec('DELETE FROM entries WHERE created_ms < ?', createdMs)
     },
+    maxId: () => sql.exec<{id: string}>('SELECT id FROM entries ORDER BY id DESC LIMIT 1').toArray()[0]?.id,
   }
 }
 
@@ -102,8 +115,8 @@ export class InboxQueue extends DurableObject<Env> {
     this.clock = clock
   }
 
-  put(id: string, envelope: string): void {
-    putCall(this.rows, id, envelope, this.clock())
+  put(channel: string, ts: string, envelope: string): string {
+    return putCall(this.rows, channel, ts, envelope, this.clock())
   }
 
   list(since: string | undefined): InboxEntry[] {

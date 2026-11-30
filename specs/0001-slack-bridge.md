@@ -337,7 +337,9 @@ without changing what the pollers do.
   `put`, `list(after)` and `ack` RPC methods. Serialized single-instance execution gives consistent reads and
   atomic writes with no list quota and no shared-key write rate limit, none of which a KV inbox can offer a
   15-second poller on the free plan. Entries are keyed `<13-digit ms>:<channel>:<ts>` → envelope JSON and swept
-  once they are an hour old, on every `put` and `list` (Durable Object storage has no TTL).
+  once they are an hour old, on every `put` and `list` (Durable Object storage has no TTL). `put` allocates the
+  id inside the object from a high-water mark, so the id order is the insertion order even when deliveries
+  interleave; a caller never chooses an id, and the runner's cursor can never hide a late-arriving write.
 - `deliver()` taps every routed envelope into the inbox. The write starts with the delivery, is awaited with a
   2-second budget after it, and a failed or stalled write is logged as `kv_limit` and never delays or fails the
   delivery.

@@ -65,7 +65,7 @@ describe('fast-lane runner', () => {
   let requests: Request[]
   let acksToFail: number
 
-  const setup = (entries: unknown[], env: Record<string, string> = {}) => {
+  const setup = (entries: unknown[] | string, env: Record<string, string> = {}) => {
     dir = mkdtempSync(join(tmpdir(), 'fast-lane-test-'))
     requests = []
     acksToFail = 0
@@ -79,7 +79,10 @@ describe('fast-lane runner', () => {
           auth: req.headers.get('authorization'),
           body: req.method === 'POST' ? await req.text() : '',
         })
-        if (url.pathname === '/inbox' && req.method === 'GET') return Response.json({ok: true, entries})
+        if (url.pathname === '/inbox' && req.method === 'GET') {
+          // A string is served verbatim: malformed-payload tests need invalid top-level JSON shapes.
+          return typeof entries === 'string' ? new Response(entries) : Response.json({ok: true, entries})
+        }
         if (url.pathname === '/inbox/ack' && req.method === 'POST') {
           if (acksToFail > 0) {
             acksToFail -= 1
@@ -394,6 +397,37 @@ describe('fast-lane runner', () => {
     expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
     expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
   })
+
+  test('an adopted run restores its handled marker, so the redelivery is acked, never re-run', async () => {
+    const adopted = entry(1764092400000, NAZAR)
+    const {env, state, droidState} = setup([adopted])
+    // The survivor: a live pid in the slot, but the crash took the handled marker with it.
+    const slot = join(state, 'active', adopted.id)
+    mkdirSync(slot, {recursive: true})
+    writeFileSync(join(slot, 'pid'), String(process.pid))
+
+    const stdout = await runOnce(env)
+
+    expect(stdout).toContain('adopted run')
+    expect(stdout).toContain('was already handled; acking the redelivery')
+    expect(existsSync(join(droidState, 'counter.json'))).toBe(false)
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+    const marker = JSON.parse(readFileSync(join(state, 'handled', `${CHANNEL}-${adopted.envelope.ts}`), 'utf8'))
+    expect(marker.state).toBe('started')
+  })
+
+  test.each([['[]'], ['null'], ['"text"'], ['{}'], ['{"ok": true, "entries": "nope"}']])(
+    'a malformed top-level payload %s is left untouched',
+    async (body) => {
+      const {env, state} = setup(body)
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('malformed inbox batch')
+      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0)
+      expect(existsSync(join(state, 'cursor'))).toBe(false)
+      expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
+    },
+  )
 
   test('gtimeout on PATH is resolved when no explicit timeout command is set', async () => {
     const binDir = mkdtempSync(join(tmpdir(), 'fast-lane-bin-'))

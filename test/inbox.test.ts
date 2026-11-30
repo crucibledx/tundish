@@ -62,11 +62,12 @@ describe('/inbox', () => {
 
   test('entries come oldest first and since filters strictly', async () => {
     const queue = fakeInboxQueue()
-    const [id1, id2, id3] = [id(NOW_MS), id(NOW_MS + 1_000), id(NOW_MS + 2_000, '1764092400.000200')]
-    // Inserted out of order on purpose: the read order must be the id order, not the write order.
-    putCall(queue.rows, id2, JSON.stringify(envelope('second')), NOW_MS)
-    putCall(queue.rows, id1, JSON.stringify(envelope('first')), NOW_MS)
-    putCall(queue.rows, id3, JSON.stringify(envelope('third')), NOW_MS)
+    // Written with interleaved caller clocks on purpose: the object allocates each id, so the id
+    // order is the insertion order even when a slower request's clock is behind.
+    const id1 = putCall(queue.rows, 'C000TEST', TS, JSON.stringify(envelope('first')), NOW_MS + 2_000)
+    const id2 = putCall(queue.rows, 'C000TEST', TS, JSON.stringify(envelope('second')), NOW_MS)
+    const id3 = putCall(queue.rows, 'C000TEST', '1764092400.000200', JSON.stringify(envelope('third')), NOW_MS + 1_000)
+    expect(id1 < id2 && id2 < id3).toBe(true)
     const env = fakeEnv({}, {INBOX_QUEUE: queue.namespace})
 
     type Page = {entries: {id: string; envelope: {text: string}}[]}
@@ -81,16 +82,15 @@ describe('/inbox', () => {
     expect(none.entries).toEqual([])
   })
 
-  test('a redelivery overwrites its entry; entries older than an hour are swept', async () => {
+  test('entries older than an hour are swept', async () => {
     const queue = fakeInboxQueue()
-    putCall(queue.rows, id(NOW_MS), JSON.stringify(envelope('first')), NOW_MS)
-    putCall(queue.rows, id(NOW_MS), JSON.stringify(envelope('re-delivered')), NOW_MS)
-    putCall(queue.rows, id(NOW_MS - INBOX_TTL_SECONDS * 1000 - 1_000), JSON.stringify(envelope('stale')), NOW_MS)
+    putCall(queue.rows, 'C000TEST', TS, JSON.stringify(envelope('stale')), NOW_MS - INBOX_TTL_SECONDS * 1000 - 1_000)
+    putCall(queue.rows, 'C000TEST', '1764092400.000200', JSON.stringify(envelope('fresh')), NOW_MS)
     const env = fakeEnv({}, {INBOX_QUEUE: queue.namespace})
 
     const all = (await (await get(env, null)).json()) as {entries: {id: string; envelope: {text: string}}[]}
     expect(all.entries).toHaveLength(1)
-    expect(all.entries[0]?.envelope.text).toBe('re-delivered')
+    expect(all.entries[0]?.envelope.text).toBe('fresh')
   })
 
   test('a store failure → 500 list_failed, never a partial batch', async () => {
@@ -109,10 +109,10 @@ describe('/inbox', () => {
 
   test('ack deletes the entry; an unknown or expired id is still a 200', async () => {
     const queue = fakeInboxQueue()
-    putCall(queue.rows, id(NOW_MS), JSON.stringify(envelope()), NOW_MS)
+    const written = putCall(queue.rows, 'C000TEST', TS, JSON.stringify(envelope()), NOW_MS)
     const env = fakeEnv({}, {INBOX_QUEUE: queue.namespace})
 
-    expect((await ack(env, {id: id(NOW_MS)})).status).toBe(200)
+    expect((await ack(env, {id: written})).status).toBe(200)
     const rest = (await (await get(env, null)).json()) as {entries: unknown[]}
     expect(rest.entries).toEqual([])
     expect((await ack(env, {id: id(NOW_MS)})).status).toBe(200)
@@ -185,6 +185,7 @@ describe('the delivery tap', () => {
       expect(await deliver(fake.deps, message(), FORGE_TOP, undefined, {...DEFAULT_TIMING, inboxTapBudgetMs: 50})).toBe(
         'delivered',
       )
+      expect(fake.logs.filter((line) => line.outcome === 'kv_limit')).toHaveLength(1)
     } finally {
       fake.restore()
     }

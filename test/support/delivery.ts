@@ -3,6 +3,7 @@ import type {HumanMessage} from '@domain/slack-event'
 import type {DeliveryDeps} from '@application/deliver'
 import type {RelayGateClient} from '@infrastructure/gate-client'
 import type {InboxEntry, InboxStore} from '@infrastructure/inbox-store'
+import {inboxId} from '@infrastructure/inbox-store'
 import type {Decision} from '@infrastructure/logging'
 import {kvPendingStore} from '@infrastructure/pending-store'
 import {clearUserNameCache, webApiClient} from '@infrastructure/slack-client'
@@ -74,9 +75,10 @@ export function fakeDelivery(
     claimAlert: (ws) => stub(ws).claimAlert(),
   }
   const inboxEntries: InboxEntry[] = []
+  let inboxSeq = 0
   const inbox: InboxStore = {
-    put: async (id, envelope) => {
-      inboxEntries.push({id, envelope})
+    put: async (channel, ts, envelope) => {
+      inboxEntries.push({id: inboxId(NOW_MS + inboxSeq++, channel, ts), envelope})
     },
     list: async (since) => inboxEntries.filter((entry) => since === undefined || entry.id > since),
     delete: async (id) => {

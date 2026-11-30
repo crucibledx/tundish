@@ -12,11 +12,10 @@ export function fakeInboxQueue(
   const namespace = {
     idFromName: (name: string) => name,
     get: () => ({
-      put: (id: string, envelope: string): Promise<void> => {
+      put: (channel: string, ts: string, envelope: string): Promise<string> => {
         if (fail.put) return Promise.reject(new Error('fake inbox failure'))
         if (fail.hang) return new Promise(() => {})
-        putCall(rows, id, envelope, clock())
-        return Promise.resolve()
+        return Promise.resolve(putCall(rows, channel, ts, envelope, clock()))
       },
       list: (since: string | undefined): Promise<InboxEntry[]> => {
         if (fail.list) return Promise.reject(new Error('fake inbox failure'))

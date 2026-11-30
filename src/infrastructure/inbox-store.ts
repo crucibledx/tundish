@@ -8,8 +8,8 @@ export const INBOX_PAGE_SIZE = 100
 export type InboxEntry = {id: string; envelope: Envelope}
 
 export type InboxStore = {
-  /** One entry per routed message; the id derives from the channel and ts, so a redelivery overwrites. */
-  put(id: string, envelope: Envelope): Promise<void>
+  /** One entry per routed message; the object allocates the id inside put (see InboxQueue.put). */
+  put(channel: string, ts: string, envelope: Envelope): Promise<void>
   /** Ids after `since`, in order (the 13-digit epoch prefix keeps lexicographic order chronological). */
   list(since: string | undefined): Promise<InboxEntry[]>
   delete(id: string): Promise<void>
@@ -33,12 +33,14 @@ export const validInboxId = (id: string): boolean => ID_PATTERN.test(id)
 export function doInboxStore(namespace: DurableObjectNamespace): InboxStore {
   const stub = () =>
     namespace.get(namespace.idFromName('inbox')) as unknown as {
-      put(id: string, envelope: string): Promise<void>
+      put(channel: string, ts: string, envelope: string): Promise<string>
       list(since: string | undefined): Promise<InboxEntry[]>
       ack(id: string): Promise<void>
     }
   return {
-    put: (id, envelope) => stub().put(id, JSON.stringify(envelope)),
+    put: async (channel, ts, envelope) => {
+      await stub().put(channel, ts, JSON.stringify(envelope))
+    },
     list: (since) => stub().list(since),
     delete: (id) => stub().ack(id),
   }

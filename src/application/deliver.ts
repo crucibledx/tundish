@@ -5,7 +5,7 @@ import type {RouteDecision} from '@domain/route'
 import type {HumanMessage} from '@domain/slack-event'
 import type {Workstream} from '@domain/workstreams'
 import type {RelayGateClient} from '@infrastructure/gate-client'
-import {inboxId, type InboxStore} from '@infrastructure/inbox-store'
+import type {InboxStore} from '@infrastructure/inbox-store'
 import {type Decision, OUTCOMES} from '@infrastructure/logging'
 import type {PendingStore} from '@infrastructure/pending-store'
 import {postRelay} from '@infrastructure/relay-client'
@@ -267,15 +267,21 @@ export async function deliver(
   }
   const userName = await deps.slack.userName(message.user, () => deps.log({...fields, outcome: OUTCOMES.FAILED}))
   const envelope = relayEnvelope(message, {ws: decision.ws, kind: decision.kind}, userName)
-  // The fast-lane inbox taps every routed envelope. The write runs alongside delivery and gets its own
-  // small budget after it, so a stalled store can never delay the relay or eat the delivery deadline;
-  // a failed write is logged, never delivered late or twice.
-  const tap = deps.inbox
-    .put(inboxId(deps.now(), envelope.channel, envelope.ts), envelope)
-    .catch(() => deps.log({...fields, outcome: OUTCOMES.KV_LIMIT}))
+  // The fast-lane inbox taps every routed envelope; the InboxQueue object allocates the entry id, so
+  // a concurrent delivery can never write an id behind the runner's cursor. The write runs alongside
+  // delivery and gets its own small budget after it, so a stalled store can never delay the relay or
+  // eat the delivery deadline; a failed or stalled write is logged once, never delivered late or twice.
+  const tap: Promise<'put' | 'put_failed'> = deps.inbox.put(envelope.channel, envelope.ts, envelope).then(
+    () => 'put' as const,
+    () => 'put_failed' as const,
+  )
   const result = await deliverEnvelope(deps, envelope, decision.via, decision.unconnected, timing, eventId, deadlineAt)
   // A plain timeout, not deps.sleep: the tap budget is not delivery deadline math, so tests must not
   // see it in the recorded retry sleeps.
-  await Promise.race([tap, new Promise((resolve) => setTimeout(resolve, timing.inboxTapBudgetMs))])
+  const settled = await Promise.race([
+    tap,
+    new Promise<'tap_budget'>((resolve) => setTimeout(() => resolve('tap_budget'), timing.inboxTapBudgetMs)),
+  ])
+  if (settled !== 'put') deps.log({...fields, outcome: OUTCOMES.KV_LIMIT})
   return result
 }

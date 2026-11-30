@@ -288,6 +288,10 @@ class Runs:
                 continue
             parts = slot.name.split(':')
             marker_key = f'{parts[1]}-{parts[2]}' if len(parts) == 3 else slot.name
+            if read_marker(marker_key) is None:
+                # The pid file predates the marker (a crash between the two writes): restore it, or
+                # the redelivery of this very id would spawn the same envelope a second time.
+                write_marker(marker_key, {'pid': pid, 'state': 'started'})
             self.children[AdoptedProc(pid)] = (slot.name, marker_key, time.monotonic(), 0.0)
             log(f'adopted run {slot.name} (pid {pid})')
 
@@ -330,6 +334,8 @@ class Runs:
         self.wait_for_slot()
         if STOP.exists():
             raise StopRequested
+        if any(child_id == inbox_id for child_id, _marker, _started, _wait in self.children.values()):
+            raise ValueError(f'{inbox_id} already has a live run')
         # Fails before Popen: with the timeout wrapper a missing droid would spawn fine and exit
         # 127 only after the entry was acked, losing it.
         droid_executable()
@@ -380,10 +386,13 @@ def poll_once(bridge: Bridge, runs: Runs) -> None:
     since = read_cursor()
     path = f'/inbox?since={since}' if since else '/inbox'
     try:
-        entries = call_bridge(bridge.url, bridge.token, 'GET', path).get('entries', [])
+        payload = call_bridge(bridge.url, bridge.token, 'GET', path)
     except (urlerror.URLError, TimeoutError, ValueError) as exc:
         log(f'poll failed: {exc}')
         return
+    # The response is untrusted boundary input: a valid JSON non-object must no more crash the
+    # runner than a malformed entry.
+    entries = payload.get('entries') if isinstance(payload, dict) else None
     if not isinstance(entries, list) or any(not valid_entry(entry) for entry in entries):
         log('malformed inbox batch; leaving it untouched')
         return
@@ -414,8 +423,8 @@ def poll_once(bridge: Bridge, runs: Runs) -> None:
                 envelope_file.unlink(missing_ok=True)
                 log('STOP file present; the staged envelope stays in the inbox')
                 break
-            except OSError as exc:
-                # No run is live: nothing may claim this envelope later, so the file goes too.
+            except (OSError, ValueError) as exc:
+                # No new run is live: nothing may claim this envelope later, so the file goes too.
                 envelope_file.unlink(missing_ok=True)
                 log(f'could not start droid for {inbox_id}: {exc}; the entry stays in the inbox')
                 break
