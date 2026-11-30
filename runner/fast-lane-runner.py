@@ -48,6 +48,8 @@ TMP_DIR = Path(os.environ.get('FAST_LANE_TMP_DIR', '/tmp'))
 # droid children only. The key never enters the runner's own environment, the plist, or a copy.
 # FAST_LANE_DAEMON_ENV overrides the path; an empty value disables the injection (tests).
 DAEMON_ENV = os.environ.get('FAST_LANE_DAEMON_ENV', os.path.expanduser('~/.config/droid/daemon.env'))
+# The only shape an unquoted daemon.env value may have; quoted values may additionally hold spaces.
+STATIC_TOKEN = re.compile(r'[A-Za-z0-9._+,/%=@:-]*')
 # Handled markers outlive the inbox TTL (1 h) by a wide margin; older ones are dropped at startup.
 HANDLED_KEEP_S = 2 * 24 * 60 * 60
 
@@ -257,8 +259,9 @@ def droid_command(prompt: str, timeout_cmd: Optional[str] = TIMEOUT_CMD) -> list
 def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
     """The env the daemon's wrapper exports (set -a; . ~/.config/droid/daemon.env): static KEY=VALUE
     lines, optional 'export ' prefix and one level of quotes; anything else is skipped. Values are
-    static only: one level of quotes is stripped, and any value still containing a dollar,
-    backtick, backslash or quote is skipped rather than injected literally. File values override
+    static only: one level of quotes is stripped; quoted values may hold spaces but no expansion,
+    escape or quote characters, and unquoted values must be plain tokens (STATIC_TOKEN), so comments,
+    concatenated quoting and operators are all skipped rather than injected literally. File values override
     the inherited environment, exactly like the shell source in ~/.local/bin/droid-daemon."""
     if not path:
         return {}
@@ -283,11 +286,17 @@ def daemon_env(path: str = DAEMON_ENV) -> dict[str, str]:
             continue
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
-        if any(c in value for c in ('$', '`', '\\', "'", '"')):
-            # Not a static value: expansion or escape syntax, or concatenated quoting the shell
-            # would join differently ('foo''bar' -> foobar). Skip it rather than inject text that
-            # could overwrite a good inherited value; never log the value itself.
+            inner = value[1:-1]
+            # Quoted values may hold spaces, but no expansion, escape or quote characters.
+            ok = not any(c in inner for c in ('$', '`', '\\', "'", '"'))
+            value = inner
+        else:
+            # Unquoted values must be plain tokens: a shell comment, operator or whitespace would
+            # parse differently under the daemon's shell than it would injected literally here.
+            ok = STATIC_TOKEN.fullmatch(value) is not None
+        if not ok:
+            # Skip rather than inject text that could overwrite a good inherited value; never log
+            # the value itself.
             log(f'warning: skipping non-static assignment for {key} in the daemon env')
             continue
         env[key] = value
