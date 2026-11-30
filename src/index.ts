@@ -1,4 +1,5 @@
 import {checkHealth} from '@application/check-health'
+import {claimThread} from '@application/claim-thread'
 import {handleSlackEvent} from '@application/handle-slack-event'
 import {loadConfig} from '@infrastructure/config'
 import type {Env} from '@infrastructure/env'
@@ -11,6 +12,7 @@ import {kvThreadMap} from '@infrastructure/thread-map'
 export {RelayGate} from '@infrastructure/relay-gate'
 
 const MAX_EVENT_BYTES = 256 * 1024
+const MAX_CLAIM_BYTES = 8 * 1024
 
 const fetch = createRouter<Env>({
   '/health': {
@@ -35,6 +37,17 @@ const fetch = createRouter<Env>({
           threads: kvThreadMap(env.BRIDGE_KV),
           log: (decision) => logDecision(decision),
         },
+      )
+      return jsonResponse(result.status, result.body)
+    },
+  },
+  '/claim': {
+    POST: async (request, env) => {
+      const body = await readBody(request, MAX_CLAIM_BYTES)
+      const result = await claimThread(
+        body === undefined ? undefined : new TextDecoder().decode(body),
+        request.headers.get('Authorization'),
+        {config: loadConfig(env), threads: kvThreadMap(env.BRIDGE_KV)},
       )
       return jsonResponse(result.status, result.body)
     },
