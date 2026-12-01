@@ -84,7 +84,7 @@ export function fakeDelivery(
     ack: async (id) => {
       const index = inboxEntries.findIndex((entry) => entry.id === id)
       if (index >= 0) inboxEntries.splice(index, 1)
-      return undefined
+      return {kind: 'cleared'}
     },
     noteAck: async () => false,
   }

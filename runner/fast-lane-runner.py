@@ -507,7 +507,7 @@ def poll_once(bridge: Bridge, runs: Runs) -> None:
             if marker is not None and (marker.get('state') == 'done' or pid_alive(marker.get('pid'))):
                 log(f'{inbox_id} was already handled; acking the redelivery')
                 # Still a pickup: the first ack may have failed before it reached Tundish. Tundish
-                # consumes its note on the first ack that arrives, so this never reacts twice.
+                # reacts once per message, however many picked-up acks arrive.
                 if not ack(bridge, inbox_id, picked_up=True):
                     break
                 newest_acked = inbox_id

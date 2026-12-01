@@ -1,5 +1,7 @@
 import type {Envelope} from '@domain/envelope'
 
+import type {AckOutcome} from './inbox-queue'
+
 /** Routed envelopes are pickup-able for one hour; the fast-lane runner polls every 15 seconds. */
 export const INBOX_TTL_SECONDS = 60 * 60
 /** One page is plenty for a 15 s poller; the caller's cursor carries the rest to the next call. */
@@ -12,11 +14,8 @@ export type InboxStore = {
   put(channel: string, ts: string, envelope: Envelope): Promise<void>
   /** Ids after `since`, in order (the 13-digit epoch prefix keeps lexicographic order chronological). */
   list(since: string | undefined): Promise<InboxEntry[]>
-  /**
-   * Removes the entry; resolves to the instant-ack ts noted for its message, if one was. A picked-up ack with no
-   * note yet is remembered, so the instant ack reacts when it is noted (see noteAck).
-   */
-  ack(id: string, pickedUp: boolean): Promise<string | undefined>
+  /** Removes the entry and settles its message's pickup reaction (see ackCall). */
+  ack(id: string, pickedUp: boolean): Promise<AckOutcome>
   /**
    * Notes the ts of the bridge's instant ack for a top-level message, so its pickup can be marked. Resolves to true
    * when the runner's pickup already arrived: the caller then adds the reaction itself.
@@ -50,7 +49,7 @@ export function doInboxStore(namespace: DurableObjectNamespace): InboxStore {
     namespace.get(namespace.idFromName('inbox')) as unknown as {
       put(channel: string, ts: string, envelope: string): Promise<string>
       list(since: string | undefined): Promise<InboxEntry[]>
-      ack(id: string, pickedUp: boolean): Promise<string | undefined>
+      ack(id: string, pickedUp: boolean): Promise<AckOutcome>
       noteAck(channel: string, ts: string, ackTs: string): Promise<boolean>
     }
   return {

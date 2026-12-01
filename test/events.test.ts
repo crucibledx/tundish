@@ -453,7 +453,7 @@ describe('POST /slack/events', () => {
       await track.drain()
       const [entry] = listCall(queue.rows, undefined, NOW_SECONDS * 1000)
       expect(entry).toBeDefined()
-      expect(ackCall(queue.rows, entry?.id ?? '', true, NOW_SECONDS * 1000)).toBe(POSTED_TS)
+      expect(ackCall(queue.rows, entry?.id ?? '', true, NOW_SECONDS * 1000)).toEqual({kind: 'react', ackTs: POSTED_TS})
     })
 
     test('a pickup that arrived before the instant ack is marked by the instant ack itself, once', async () => {
@@ -489,7 +489,7 @@ describe('POST /slack/events', () => {
       )
       await track.drain()
       const [entry] = listCall(queue.rows, undefined, NOW_SECONDS * 1000)
-      expect(ackCall(queue.rows, entry?.id ?? '', false, NOW_SECONDS * 1000)).toBeUndefined()
+      expect(ackCall(queue.rows, entry?.id ?? '', true, NOW_SECONDS * 1000)).toEqual({kind: 'waiting'})
       expect(logged()).toContainEqual(DELIVERED)
     })
 

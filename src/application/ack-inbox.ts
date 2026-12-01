@@ -3,6 +3,7 @@ import {z} from 'zod'
 import type {BridgeConfig, ConfigResult} from '@domain/config'
 import {PICKED_UP_REACTION} from '@domain/notices'
 import {bearerMatches} from '@infrastructure/bearer'
+import type {AckOutcome} from '@infrastructure/inbox-queue'
 import {inboxMessage, type InboxStore, validInboxId} from '@infrastructure/inbox-store'
 import {type Decision, OUTCOMES} from '@infrastructure/logging'
 import type {SlackClient} from '@infrastructure/slack-client'
@@ -54,31 +55,28 @@ export async function ackInbox(
   }
   const body = ackBody.safeParse(raw)
   if (!body.success) return {status: 400, body: {ok: false, error: 'invalid_body'}}
-  const pickedUp = body.data.picked_up === true
-  let ackTs: string | undefined
+  let outcome: AckOutcome
   try {
-    ackTs = await inbox.ack(body.data.id, pickedUp)
+    outcome = await inbox.ack(body.data.id, body.data.picked_up === true)
   } catch {
     return {status: 500, body: {ok: false, error: 'delete_failed'}}
   }
-  if (pickedUp) markPickedUp(body.data.id, ackTs, slack(config.config), waitUntil, log)
+  markPickedUp(body.data.id, outcome, slack(config.config), waitUntil, log)
   return {status: 200, body: {ok: true}}
 }
 
 function markPickedUp(
   id: string,
-  ackTs: string | undefined,
+  outcome: AckOutcome,
   slack: SlackClient,
   waitUntil: AckDeps['waitUntil'],
   log: AckDeps['log'],
 ): void {
   const {channel, ts} = inboxMessage(id)
-  if (ackTs === undefined) {
-    log({channel, ts, outcome: NO_INSTANT_ACK})
-    return
-  }
+  if (outcome.kind === 'waiting') log({channel, ts, outcome: NO_INSTANT_ACK})
+  if (outcome.kind !== 'react') return
   waitUntil(
-    slack.addReaction(channel, ackTs, PICKED_UP_REACTION).catch(() => {
+    slack.addReaction(channel, outcome.ackTs, PICKED_UP_REACTION).catch(() => {
       log({channel, ts, outcome: OUTCOMES.FAILED})
     }),
   )

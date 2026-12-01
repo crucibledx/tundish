@@ -1,4 +1,4 @@
-import {ackCall, listCall, memoryInboxRows, noteAckCall, putCall} from '@infrastructure/inbox-queue'
+import {ackCall, type AckOutcome, listCall, memoryInboxRows, noteAckCall, putCall} from '@infrastructure/inbox-queue'
 import type {InboxEntry} from '@infrastructure/inbox-store'
 
 import {NOW_MS} from './delivery'
@@ -21,7 +21,7 @@ export function fakeInboxQueue(
         if (fail.list) return Promise.reject(new Error('fake inbox failure'))
         return Promise.resolve(listCall(rows, since, clock()))
       },
-      ack: (id: string, pickedUp: boolean): Promise<string | undefined> => {
+      ack: (id: string, pickedUp: boolean): Promise<AckOutcome> => {
         if (fail.ack) return Promise.reject(new Error('fake inbox failure'))
         return Promise.resolve(ackCall(rows, id, pickedUp, clock()))
       },
