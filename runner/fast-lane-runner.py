@@ -293,6 +293,14 @@ def read_output(slot: Path) -> Optional[bytes]:
         return None
 
 
+def output_time(slot: Path) -> float:
+    """When the run last wrote output, which for a failed run is when it failed; now if unknown."""
+    try:
+        return (slot / 'out.log').stat().st_mtime
+    except OSError:
+        return time.time()
+
+
 def append_output(inbox_id: str, info: dict, output: Optional[bytes]) -> None:
     """exec.log gets each run as one block once it ends, so two concurrent runs never interleave."""
     if output is None:
@@ -327,9 +335,10 @@ def iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec='seconds')
 
 
-def schedule_retry(inbox_id: str, info: dict, delay: float) -> bool:
-    """Keeps the envelope of a usage-limited run to run again after `delay`. One file per envelope, so
-    a message has at most one pending retry; false (logged) when the retries or the age run out."""
+def schedule_retry(inbox_id: str, info: dict, delay: float, failed_at: float) -> bool:
+    """Keeps the envelope of a usage-limited run to run again `delay` after it failed (a run found dead
+    at startup failed before the restart, so the delay counts from then). One file per envelope, so a
+    message has at most one pending retry; false (logged) when the retries or the age run out."""
     envelope, retries = info.get('envelope'), retries_of(info)
     if not valid_entry({'id': inbox_id, 'envelope': envelope}):
         log(f'{inbox_id} hit the usage limit, but its envelope is unknown; not retried')
@@ -337,7 +346,7 @@ def schedule_retry(inbox_id: str, info: dict, delay: float) -> bool:
     if retries >= RETRY_MAX:
         log(f'{inbox_id} hit the usage limit after {retries} retries; giving up')
         return False
-    next_at = time.time() + delay
+    next_at = failed_at + delay
     if next_at - float(envelope['ts']) > RETRY_MAX_AGE_S:
         log(f'{inbox_id} hit the usage limit; a retry at {iso(next_at)} would be too late; giving up')
         return False
@@ -465,12 +474,16 @@ class Runs:
                 # Dead — or worse, a reused pid belonging to someone else after a reboot. Record the
                 # run with its original timings and free the slot; the redelivery starts it fresh.
                 run_info, output = read_run_info(slot), read_output(slot)
-                # Its entry is already acked, so nothing redelivers a run that hit the usage limit.
-                delay = usage_limit_delay(
+                marker = read_marker(marker_key)
+                # A "done" or "retry" marker means the previous runner already settled this run (a
+                # timeout, say) and crashed before freeing the slot: its output decides nothing now.
+                settled = marker is not None and marker.get('state') in ('done', 'retry')
+                # Otherwise its entry is already acked, so nothing redelivers a run that hit the
+                # usage limit.
+                delay = None if settled else usage_limit_delay(
                     (output or b'').decode('utf-8', 'replace'), retries_of(run_info)
                 )
-                retrying = delay is not None and schedule_retry(slot.name, run_info, delay)
-                marker = read_marker(marker_key)
+                retrying = delay is not None and schedule_retry(slot.name, run_info, delay, output_time(slot))
                 if retrying:
                     write_marker(marker_key, {**(marker or {}), 'state': 'retry'})
                 elif marker is not None and marker.get('state') == 'started':
@@ -521,7 +534,7 @@ class Runs:
                 outcome = 'usage_limit'
             # The durable effects come first and the slot goes last: a crash in between leaves a dead
             # slot that the next runner settles the same way (see __init__), never a lost retry.
-            retrying = delay is not None and schedule_retry(inbox_id, info, delay)
+            retrying = delay is not None and schedule_retry(inbox_id, info, delay, output_time(slot))
             if outcome == 'done':
                 # Only a clean finish earns the reaction; main() sends the ack, outside the slot wait.
                 write_private(DONE_ACKS / inbox_id, '')

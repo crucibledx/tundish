@@ -1,5 +1,15 @@
 import {execSync} from 'node:child_process'
-import {chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import {homedir, tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, describe, expect, test} from 'bun:test'
@@ -1085,6 +1095,61 @@ describe('fast-lane runner', () => {
       expect(JSON.parse(readFileSync(retryFile(state, lost), 'utf8'))).toMatchObject({id: lost.id, retries: 1})
       expect(markerOf(state, lost).state).toBe('retry')
       expect(readFileSync(join(state, 'exec.log'), 'utf8')).toContain('402')
+      expect(readdirSync(join(state, 'active'))).toEqual([])
+    })
+
+    test('a run that died at the usage limit counts its reset from the failure, not the restart', async () => {
+      const downS = 2.5 * 60 * 60
+      const lost = fresh(downS + 30)
+      const {env, state} = setup([])
+      const slot = join(state, 'active', lost.id)
+      mkdirSync(slot, {recursive: true})
+      writeFileSync(
+        join(slot, 'run.json'),
+        JSON.stringify({
+          ...JSON.parse(runFile(process.pid, 1, 'bogus-stamp-from-before-the-reboot')),
+          envelope: lost.envelope,
+          retries: 0,
+        }),
+      )
+      writeFileSync(join(slot, 'out.log'), LIMIT_ERROR.replace('resets in 0h 0min', 'resets in 4h 0min'))
+      // The run failed 2.5 hours ago; the runner was down since.
+      const failedAt = Date.now() / 1000 - downS
+      utimesSync(join(slot, 'out.log'), failedAt, failedAt)
+      await runOnce(env)
+
+      const retry = JSON.parse(readFileSync(retryFile(state, lost), 'utf8')) as {next_at: number; retries: number}
+      expect(retry.retries).toBe(1)
+      expect(Math.abs(retry.next_at - (failedAt + 4 * 3600 + 60))).toBeLessThan(5)
+      expect(markerOf(state, lost).state).toBe('retry')
+    })
+
+    test('a dead run the previous runner already settled is never retried from its output', async () => {
+      const settled = fresh(30)
+      const {env, state, droidState} = setup([])
+      // A run that printed the 402 and then timed out: reap wrote "done" and crashed before freeing the slot.
+      const slot = join(state, 'active', settled.id)
+      mkdirSync(slot, {recursive: true})
+      writeFileSync(
+        join(slot, 'run.json'),
+        JSON.stringify({
+          ...JSON.parse(runFile(process.pid, 1, 'bogus-stamp-from-before-the-reboot')),
+          envelope: settled.envelope,
+          retries: 0,
+        }),
+      )
+      writeFileSync(join(slot, 'out.log'), LIMIT_ERROR)
+      mkdirSync(join(state, 'handled'), {recursive: true})
+      writeFileSync(
+        join(state, 'handled', `${CHANNEL}-${settled.envelope.ts}`),
+        JSON.stringify({pid: 1, state: 'done'}),
+      )
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('recorded as lost')
+      expect(readdirSync(join(state, 'retry'))).toEqual([])
+      expect(markerOf(state, settled).state).toBe('done')
+      expect(droidRuns(droidState)).toBe(0)
       expect(readdirSync(join(state, 'active'))).toEqual([])
     })
 

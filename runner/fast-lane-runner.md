@@ -16,7 +16,8 @@ names plus a minute (5, 20, then 80 minutes when it names none), never sooner th
 (`FAST_LANE_RETRY_MAX_AGE_S`, one full limit window). Each decision is logged in `runner.log`. A retry starts only
 while another run slot stays free for new messages (with `FAST_LANE_SLOTS=1`, on the free slot) and never while
 `STOP` is present; it never blocks polling. The retry's prompt says an earlier attempt may already have answered,
-so the droid reads the thread before posting. Any other failure, a timeout included, is recorded in `runs.jsonl`
+so the droid reads the thread before posting. A run found dead at startup is checked the same way unless the previous
+runner had already settled it, and its wait counts from when it failed, not from the restart. Any other failure, a timeout included, is recorded in `runs.jsonl`
 and dropped, as before.
 
 What the reaction does not cover: a run a previous runner started and this one adopted after a restart has no
