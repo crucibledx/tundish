@@ -1,9 +1,13 @@
 import {afterEach, beforeEach, describe, expect, type Mock, setSystemTime, spyOn, test} from 'bun:test'
 
+import {ackCall, listCall} from '@infrastructure/inbox-queue'
+import {inboxId} from '@infrastructure/inbox-store'
+
 import worker from '../src/index'
 import {clearUserNameCache} from '../src/infrastructure/slack-client'
 import {FAKE_SECRETS, fakeCtx, fakeEnv, trackingCtx} from './support/env'
-import {okFetch, relayPosts, slackCalls, stubFetch} from './support/fetch'
+import {okFetch, POSTED_TS, relayPosts, slackCalls, stubFetch} from './support/fetch'
+import {fakeInboxQueue} from './support/inbox'
 import {fakeKv} from './support/kv'
 import {messagePayload, NOW_SECONDS, postEvent, slackRequest} from './support/slack'
 
@@ -437,6 +441,67 @@ describe('POST /slack/events', () => {
         (body) => typeof body?.text === 'string' && body.text.startsWith('Got it, routed to '),
       )
       expect(acks).toHaveLength(1)
+    })
+
+    test('the instant ack ts is noted in the inbox, for the fast-lane pickup reaction', async () => {
+      const queue = fakeInboxQueue()
+      await postEvent(
+        await slackRequest(messagePayload()),
+        fakeEnv({}, {BRIDGE_KV: fakeKv().kv, INBOX_QUEUE: queue.namespace}),
+        track.ctx,
+      )
+      await track.drain()
+      const [entry] = listCall(queue.rows, undefined, NOW_SECONDS * 1000)
+      expect(entry).toBeDefined()
+      expect(ackCall(queue.rows, entry?.id ?? '', true, NOW_SECONDS * 1000)).toEqual({kind: 'react', ackTs: POSTED_TS})
+    })
+
+    test('a pickup that arrived before the instant ack is marked by the instant ack itself, once', async () => {
+      const queue = fakeInboxQueue()
+      // The runner's picked-up ack won the race: it waits in the inbox for the instant ack's ts.
+      ackCall(queue.rows, inboxId(NOW_SECONDS * 1000, 'C000TEST', TS), true, NOW_SECONDS * 1000)
+      await postEvent(
+        await slackRequest(messagePayload()),
+        fakeEnv({}, {BRIDGE_KV: fakeKv().kv, INBOX_QUEUE: queue.namespace}),
+        track.ctx,
+      )
+      await track.drain()
+      expect(slackCalls(network.calls).filter((call) => call.method === 'reactions.add')).toEqual([
+        {
+          method: 'reactions.add',
+          url: 'https://slack.com/api/reactions.add',
+          body: {channel: 'C000TEST', timestamp: POSTED_TS, name: 'white_check_mark'},
+        },
+      ])
+      expect(logged()).toContainEqual(DELIVERED)
+    })
+
+    test('an instant ack whose answer has no ts notes nothing and still delivers', async () => {
+      network.restore()
+      network = stubFetch((call) =>
+        call.url.includes('slack.com/api/chat.postMessage') ? Response.json({ok: true}) : okFetch(call),
+      )
+      const queue = fakeInboxQueue()
+      await postEvent(
+        await slackRequest(messagePayload()),
+        fakeEnv({}, {BRIDGE_KV: fakeKv().kv, INBOX_QUEUE: queue.namespace}),
+        track.ctx,
+      )
+      await track.drain()
+      const [entry] = listCall(queue.rows, undefined, NOW_SECONDS * 1000)
+      expect(ackCall(queue.rows, entry?.id ?? '', true, NOW_SECONDS * 1000)).toEqual({kind: 'waiting'})
+      expect(logged()).toContainEqual(DELIVERED)
+    })
+
+    test('a failed note costs only the reaction: logged as kv_limit, delivery unaffected', async () => {
+      await postEvent(
+        await slackRequest(messagePayload()),
+        fakeEnv({}, {BRIDGE_KV: fakeKv().kv, INBOX_QUEUE: fakeInboxQueue({noteAck: true}).namespace}),
+        track.ctx,
+      )
+      await track.drain()
+      expect(logged()).toContainEqual({...FIELDS, outcome: 'kv_limit', ws: 'root', via: 'channel'})
+      expect(logged()).toContainEqual(DELIVERED)
     })
 
     test('a reply keeps the eyes reaction and gets no instant ack', async () => {

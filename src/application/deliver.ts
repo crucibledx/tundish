@@ -1,6 +1,6 @@
 import type {BridgeConfig} from '@domain/config'
 import {type Envelope, relayEnvelope} from '@domain/envelope'
-import {NOTICES} from '@domain/notices'
+import {NOTICES, RELAY_ACCEPTED_REACTION} from '@domain/notices'
 import type {RouteDecision} from '@domain/route'
 import type {HumanMessage} from '@domain/slack-event'
 import type {Workstream} from '@domain/workstreams'
@@ -62,7 +62,7 @@ const RESERVE_MS = 2_500
 const inMs = (deps: DeliveryDeps, ms: number): string => new Date(deps.now() + ms).toISOString()
 
 /** A failing Slack call is logged, not retried, and never affects delivery (AC-32). */
-async function notice(deps: DeliveryDeps, fields: LogFields, post: () => Promise<void>): Promise<void> {
+async function notice(deps: DeliveryDeps, fields: LogFields, post: () => Promise<unknown>): Promise<void> {
   try {
     await post()
   } catch {
@@ -82,7 +82,7 @@ export async function ack(
 ): Promise<void> {
   const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
   if (envelope.kind !== 'top') {
-    await notice(deps, fields, () => deps.slack.addReaction(envelope.channel, envelope.ts, 'eyes'))
+    await notice(deps, fields, () => deps.slack.addReaction(envelope.channel, envelope.ts, RELAY_ACCEPTED_REACTION))
   }
   if (unconnected !== undefined) {
     await notice(deps, fields, () =>

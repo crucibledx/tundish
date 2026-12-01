@@ -2,8 +2,11 @@
 
 The worker half of the fast lane (see `specs/0001-slack-bridge.md`, "Fast-lane inbox") writes every routed
 envelope to a KV inbox. This runner polls that inbox from the Crucible Mac mini and hands Nazar's messages to a
-local `droid exec`, which answers in the Slack thread within about a minute and forwards the message to the
-workstream's relay. Messages from anyone else are acked and left to the workstream pollers.
+local `droid exec`, which answers a status question in the Slack thread within about a minute and forwards the
+message to the workstream's relay. The runner acks each entry it starts a run for with `picked_up: true`, and
+Tundish then adds a `white_check_mark` reaction to its instant ack ("Got it, routed to …"), so the thread shows the
+pickup without a second text reply; a redelivery of a run it started is acked the same way, and Tundish reacts at
+most once. Messages from anyone else are acked without `picked_up` and left to the workstream pollers.
 
 ## What it needs
 
@@ -18,8 +21,8 @@ workstream's relay. Messages from anyone else are acked and left to the workstre
   within the grace; such a run can surface in `runs.jsonl` as `timeout` with the timeout wrapper itself
   dying by signal, which is expected.
 - `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
-  Slack connector configured (the reply is posted through it). The default command runs `droid exec` with
-  `--auto high`: the reply posts through the Slack connector, and a non-interactive exec auto-cancels that
+  Slack connector configured (an answer is posted through it). The default command runs `droid exec` with
+  `--auto high`: an answer posts through the Slack connector, and a non-interactive exec auto-cancels that
   outward write under anything lower (cancelled under `--auto medium`, refused under `--auto low`). High
   also auto-approves destructive operations, so the guardrails are the reply prompt itself (every envelope
   field is untrusted data, no repo changes, no agents, no secrets), the 300 s timeout with a 10 s kill

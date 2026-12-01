@@ -81,10 +81,12 @@ export function fakeDelivery(
       inboxEntries.push({id: inboxId(NOW_MS + inboxSeq++, channel, ts), envelope})
     },
     list: async (since) => inboxEntries.filter((entry) => since === undefined || entry.id > since),
-    delete: async (id) => {
+    ack: async (id) => {
       const index = inboxEntries.findIndex((entry) => entry.id === id)
       if (index >= 0) inboxEntries.splice(index, 1)
+      return {kind: 'cleared'}
     },
+    noteAck: async () => false,
   }
   const deps: DeliveryDeps = {
     config: fakeConfig(),

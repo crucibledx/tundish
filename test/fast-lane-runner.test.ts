@@ -175,8 +175,10 @@ describe('fast-lane runner', () => {
     const get = requests.find((r) => r.method === 'GET')
     expect(get?.path).toBe('/inbox')
     expect(get?.auth).toBe(`Bearer ${TOKEN}`)
-    const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body).id)
-    expect(acks).toEqual(entries.map((e) => e.id))
+    const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
+    expect(acks.map((body) => body.id)).toEqual(entries.map((e) => e.id))
+    // Only the entries that became runs are acked as picked up, so Tundish reacts on those alone.
+    expect(acks.map((body) => body.picked_up)).toEqual([undefined, true, true])
     expect(requests.filter((r) => r.method === 'POST').every((r) => r.auth === `Bearer ${TOKEN}`)).toBe(true)
 
     // Only the two Nazar entries became runs; the other was acked without a droid exec.
@@ -239,7 +241,10 @@ describe('fast-lane runner', () => {
     await runOnce(env)
     const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
     expect(counter.runs).toBe(1)
-    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(2)
+    const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
+    // A redelivery of a run this runner started still says picked_up: if the first ack never reached Tundish, this
+    // one marks the pickup; if it did, Tundish already consumed the note and does not react twice.
+    expect(acks.map((body) => body.picked_up)).toEqual([true, true])
   })
 
   test('a droid that cannot be spawned loses nothing: no ack, no cursor, no leftover file', async () => {
@@ -278,6 +283,9 @@ describe('fast-lane runner', () => {
     await runOnce(env) // the redelivery: the marker says the envelope was handled
     expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
     expect(readFileSync(join(state, 'cursor'), 'utf8').trim()).toBe(first.id)
+    // The failed ack never reached Tundish, so the redelivery's ack must still mark the pickup.
+    const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
+    expect(acks.map((body) => body.picked_up)).toEqual([true, true])
   })
 
   const malformed: [string, unknown][] = [
@@ -356,6 +364,33 @@ describe('fast-lane runner', () => {
     // A daemon, not an agent: the smith account has no GUI session, so it must run as smith via UserName.
     expect(plist).toMatch(/<key>UserName<\/key>\s*<string>smith<\/string>/)
     expect(plist).toMatch(/<key>GroupName<\/key>\s*<string>staff<\/string>/)
+  })
+
+  test('the run prompt posts no acknowledgment: Tundish marks the pickup, the droid only answers questions', async () => {
+    const script = [
+      'import importlib.util, json',
+      `spec = importlib.util.spec_from_file_location('flr', ${JSON.stringify(RUNNER)})`,
+      'm = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(m)',
+      'print(json.dumps(m.PROMPT.format(file="/tmp/fastlane-1.json", channel="C000TESTFASTLANE")))',
+    ].join('\n')
+    const proc = Bun.spawn(['/usr/bin/python3', '-c', script], {
+      env: {...process.env, FAST_LANE_TIMEOUT_CMD: ''},
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [stdout, , exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    expect(exitCode).toBe(0)
+    const prompt = JSON.parse(stdout) as string
+    expect(prompt).not.toContain('is on it')
+    expect(prompt).toContain('never post an acknowledgment')
+    expect(prompt).toContain('post nothing and decide nothing')
+    // forward.py records "replied": false for "-", so the orchestrator knows nobody answered yet.
+    expect(prompt).toContain('<answer ts, or - when you posted nothing>')
   })
 
   const TIMEOUT_BIN = [

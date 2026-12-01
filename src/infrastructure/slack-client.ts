@@ -3,6 +3,9 @@ import {z} from 'zod'
 const SLACK_API = 'https://slack.com/api'
 const USER_TIMEOUT_MS = 3_000
 
+/** A chat.postMessage answer; the ts is what a later reactions.add on the posted message needs. */
+const posted = z.object({ts: z.string().regex(/^\d{1,10}\.\d{1,9}$/)})
+
 /** Untrusted boundary input: only an ok users.info with string names counts as a good answer. */
 const usersInfo = z.object({
   ok: z.boolean(),
@@ -20,8 +23,11 @@ export function clearUserNameCache(): void {
 }
 
 export type SlackClient = {
-  /** A thread reply when threadTs is set, else a top-level post. Throws on failure; callers log, never retry. */
-  postMessage(channel: string, text: string, threadTs?: string): Promise<void>
+  /**
+   * A thread reply when threadTs is set, else a top-level post, resolving to the posted message's ts (undefined when
+   * Slack's answer carries none). Throws on failure; callers log, never retry.
+   */
+  postMessage(channel: string, text: string, threadTs?: string): Promise<string | undefined>
   addReaction(channel: string, ts: string, name: string): Promise<void>
   /**
    * Display name, else real name, else the user id when users.info fails or times out (AC-33). A failing call is
@@ -32,7 +38,7 @@ export type SlackClient = {
 
 /** The Slack Web API with the bot token; every call times out after 3 s. */
 export function webApiClient(token: string, fetchImpl: typeof fetch = fetch, timeoutMs = USER_TIMEOUT_MS): SlackClient {
-  const call = async (method: string, body: Record<string, string>): Promise<void> => {
+  const call = async (method: string, body: Record<string, string>): Promise<unknown> => {
     const response = await fetchImpl(`${SLACK_API}/${method}`, {
       method: 'POST',
       headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8'},
@@ -41,12 +47,21 @@ export function webApiClient(token: string, fetchImpl: typeof fetch = fetch, tim
     })
     const result = (await response.json()) as {ok?: boolean; error?: string}
     if (!response.ok || result.ok !== true) throw new Error(`slack ${method} failed: ${result.error ?? 'http'}`)
+    return result
   }
 
   return {
-    postMessage: (channel, text, threadTs) =>
-      call('chat.postMessage', threadTs === undefined ? {channel, text} : {channel, text, thread_ts: threadTs}),
-    addReaction: (channel, ts, name) => call('reactions.add', {channel, timestamp: ts, name}),
+    postMessage: async (channel, text, threadTs) => {
+      const result = await call(
+        'chat.postMessage',
+        threadTs === undefined ? {channel, text} : {channel, text, thread_ts: threadTs},
+      )
+      const parsed = posted.safeParse(result)
+      return parsed.success ? parsed.data.ts : undefined
+    },
+    addReaction: async (channel, ts, name) => {
+      await call('reactions.add', {channel, timestamp: ts, name})
+    },
     userName: async (userId, onFailure) => {
       const cached = userNameCache.get(userId)
       if (cached !== undefined) return cached

@@ -104,12 +104,18 @@ const fetch = createRouter<Env>({
       ).then((result) => jsonResponse(result.status, result.body)),
   },
   '/inbox/ack': {
-    POST: async (request, env) => {
+    POST: async (request, env, ctx) => {
       const body = await readBody(request, MAX_BEARER_BODY_BYTES)
       const result = await ackInbox(
         body === undefined ? undefined : decoder.decode(body),
         request.headers.get('Authorization'),
-        {config: loadConfig(env), inbox: doInboxStore(env.INBOX_QUEUE)},
+        {
+          config: loadConfig(env),
+          inbox: doInboxStore(env.INBOX_QUEUE),
+          slack: (config) => webApiClient(config.slackBotToken),
+          waitUntil: (promise) => ctx.waitUntil(promise),
+          log: (decision) => logDecision(decision),
+        },
       )
       return jsonResponse(result.status, result.body)
     },

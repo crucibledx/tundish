@@ -1,6 +1,6 @@
 import type {BridgeConfig, ConfigResult} from '@domain/config'
 import {messageRecord, recordKey} from '@domain/message-record'
-import {NOTICES} from '@domain/notices'
+import {NOTICES, PICKED_UP_REACTION} from '@domain/notices'
 import {channelRoute, route, type RouteDecision} from '@domain/route'
 import {
   filterMessage,
@@ -153,7 +153,9 @@ async function recordMessage(
 /**
  * The instant ack (D1): a routed top-level message is answered at once, so the requester sees where it went
  * without waiting on the relay. Posted once — a retried event is a duplicate and returns before this — and a
- * failure is logged like any failing Slack call, never blocking delivery (AC-32).
+ * failure is logged like any failing Slack call, never blocking delivery (AC-32). Its ts is noted in the inbox,
+ * so the fast-lane pickup can react on it; when the pickup already arrived, the reaction is added here. Losing the
+ * note costs only the reaction.
  */
 async function instantAck(
   delivery: DeliveryDeps,
@@ -162,8 +164,24 @@ async function instantAck(
   fields: LogFields,
   log: SlackEventDeps['log'],
 ): Promise<void> {
+  let ackTs: string | undefined
   try {
-    await delivery.slack.postMessage(message.channel, NOTICES.instantAck(decision.ws), message.ts)
+    ackTs = await delivery.slack.postMessage(message.channel, NOTICES.instantAck(decision.ws), message.ts)
+  } catch {
+    log({...fields, outcome: OUTCOMES.FAILED, ws: decision.ws, via: decision.via})
+    return
+  }
+  if (ackTs === undefined) return
+  let pickedUp: boolean
+  try {
+    pickedUp = await delivery.inbox.noteAck(message.channel, message.ts, ackTs)
+  } catch {
+    log({...fields, outcome: OUTCOMES.KV_LIMIT, ws: decision.ws, via: decision.via})
+    return
+  }
+  if (!pickedUp) return
+  try {
+    await delivery.slack.addReaction(message.channel, ackTs, PICKED_UP_REACTION)
   } catch {
     log({...fields, outcome: OUTCOMES.FAILED, ws: decision.ws, via: decision.via})
   }
