@@ -11,10 +11,17 @@ message, so a failed run never shows it, and Tundish reacts at most once. Messag
 
 A run that fails because the Droid account hit its usage limit (`droid exec` prints a `402 … usage limit (resets in
 Xh Ymin)` error) is not lost: the runner keeps its envelope in `retry/` and runs it again after the reset the error
-names plus a minute, never sooner than 5 minutes after the failure (`FAST_LANE_RETRY_MIN_S`), at most 3 more times
-(`FAST_LANE_RETRY_MAX`), and never for a message older than 6 hours (`FAST_LANE_RETRY_MAX_AGE_S`, one full limit
-window). Each decision is logged in `runner.log`. A retry starts only on a free run slot and never while `STOP` is
-present; it never blocks polling. Any other failure is recorded in `runs.jsonl` and dropped, as before.
+names plus a minute (5, 20, then 80 minutes when it names none), never sooner than 5 minutes after the failure
+(`FAST_LANE_RETRY_MIN_S`), at most 3 more times (`FAST_LANE_RETRY_MAX`), and never for a message older than 6 hours
+(`FAST_LANE_RETRY_MAX_AGE_S`, one full limit window). Each decision is logged in `runner.log`. A retry starts only
+while another run slot stays free for new messages (with `FAST_LANE_SLOTS=1`, on the free slot) and never while
+`STOP` is present; it never blocks polling. The retry's prompt says an earlier attempt may already have answered,
+so the droid reads the thread before posting. Any other failure, a timeout included, is recorded in `runs.jsonl`
+and dropped, as before.
+
+What the reaction does not cover: a run a previous runner started and this one adopted after a restart has no
+known exit code, so it never reacts (its output is still checked for the usage limit). A run whose forward to the
+relay failed still exits 0 and reacts; the droid posts the "Couldn't reach" line in the thread instead.
 
 ## What it needs
 
@@ -96,8 +103,13 @@ State lives in `~/.workstream/fast-lane/`:
   message; markers are swept after two days.
 - `retry/` — one file per envelope waiting to run again after the usage limit resets (`<channel>-<ts>.json`:
   inbox id, envelope, retry number, `next_at`). Delete a file to cancel its retry.
-- `done-acks/` — finished runs whose `picked_up` ack has not reached Tundish yet; resent every loop and dropped
-  after an hour, when Tundish has swept the instant-ack note it would react on.
+- `done-acks/` — finished runs whose `picked_up` ack has not reached Tundish yet; resent every loop (not while
+  `STOP` is present), dropped on a 4xx answer and once the message is 8 hours old, when Tundish has swept the
+  instant-ack note it would react on.
+
+The state files that hold message text (`handled/`, `retry/`, `active/*/run.json` and `out.log`) are written
+owner-only (0600), and markers and retry files are replaced atomically.
+
 - `runs.jsonl` — one line per run: `wait_s` (Slack message to run start, the latency we care about),
   `outcome` (`done`, `timeout`, `failed:<rc>`, `usage_limit` for a run that hit the Droid usage limit, plus
   `adopted:exit` for a run a previous runner started and `lost` for one that died before this runner could adopt

@@ -17,7 +17,7 @@ State lives under ~/.workstream/fast-lane/ (FAST_LANE_STATE_DIR overrides it):
   handled/    one marker per processed envelope (<channel>-<ts>): the run's pid while it is live,
               "retry" while a retry waits, "done" afterwards; a redelivery is acked, never re-run
   retry/      one file per envelope waiting to run again after the usage limit resets
-  done-acks/  finished runs whose picked-up ack has not reached Tundish yet
+  done-acks/  finished runs whose picked-up ack has not reached Tundish yet (dropped after 8 hours)
   runs.jsonl  one JSON line per run: id, wait_s, outcome, duration_s
   exec.log    droid exec stdout/stderr, one block per run, appended when the run ends
 """
@@ -72,9 +72,14 @@ RETRY_MAX_AGE_S = float(os.environ.get('FAST_LANE_RETRY_MAX_AGE_S', str(6 * 60 *
 # The 402 rounds its reset time down to the minute; the margin keeps a retry from landing just before it.
 RESET_MARGIN_S = 60
 USAGE_LIMIT = re.compile(r'\b402\b[^\n]*usage limit', re.IGNORECASE)
-RESETS_IN = re.compile(r'resets in (\d+)h (\d+)\s*min')
-# Tundish keeps a message's instant-ack note for an hour; a picked-up ack after that reacts nowhere.
-DONE_ACK_KEEP_S = 60 * 60
+RESETS_IN = re.compile(r'resets in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*min)?', re.IGNORECASE)
+# Tundish keeps a message's instant-ack note for 8 hours (PICKUP_TTL_SECONDS), past the retry window
+# plus a run; a picked-up ack for an older message would react nowhere, so it is dropped instead.
+DONE_ACK_MAX_AGE_S = 8 * 60 * 60
+# Said to a retry's droid: a run cut off by the limit may already have answered before it stopped.
+RETRY_NOTE = """
+
+This is a retry: an earlier attempt stopped at the Droid usage limit and may already have answered. Read the thread first; if it already holds your answer, post nothing and forward with that answer's ts."""
 
 STOP = STATE / 'STOP'
 CURSOR = STATE / 'cursor'
@@ -211,8 +216,18 @@ def read_marker(key: str) -> Optional[dict]:
         return None
 
 
+def write_private(path: Path, text: str) -> None:
+    """Owner-only (the files hold Nazar's message text) and atomic: a crash mid-write must never leave
+    a torn marker, which would read as unhandled and run the message twice."""
+    tmp = path.with_name(path.name + '.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
 def write_marker(key: str, marker: dict) -> None:
-    (HANDLED / key).write_text(json.dumps(marker))
+    write_private(HANDLED / key, json.dumps(marker))
 
 
 def pid_alive(pid: object) -> bool:
@@ -270,25 +285,37 @@ def read_run_info(slot: Path) -> dict:
         return {}
 
 
-def collect_output(slot: Path, inbox_id: str, info: dict) -> str:
-    """Appends the run's output to exec.log as one block and returns it. Each run writes to its own file
-    in its slot, so two concurrent runs never interleave and a failure can be read back for its cause."""
+def read_output(slot: Path) -> Optional[bytes]:
+    """The run's own output file; None for a run started before runs had one (it wrote to exec.log)."""
     try:
-        output = (slot / 'out.log').read_bytes()
+        return (slot / 'out.log').read_bytes()
     except OSError:
-        output = b''
+        return None
+
+
+def append_output(inbox_id: str, info: dict, output: Optional[bytes]) -> None:
+    """exec.log gets each run as one block once it ends, so two concurrent runs never interleave."""
+    if output is None:
+        return
     with EXEC_LOG.open('ab') as fh:
         fh.write(f"\n=== {inbox_id} started {info.get('started', '?')} ===\n".encode() + output)
-    return output.decode('utf-8', 'replace')
 
 
-def usage_limit_delay(output: str) -> Optional[float]:
+def retries_of(info: dict) -> int:
+    retries = info.get('retries', 0)
+    return retries if isinstance(retries, int) and not isinstance(retries, bool) and retries >= 0 else 0
+
+
+def usage_limit_delay(output: str, retries: int = 0) -> Optional[float]:
     """Seconds until a run that hit the Droid usage limit may run again; None for any other failure.
-    The 402 names its reset ("resets in 0h 0min"); without one, the retry backs off RETRY_MIN_S."""
+    The 402 names its reset ("resets in 0h 0min"): that plus a margin, never under RETRY_MIN_S.
+    Without a readable reset the wait grows with each retry (5, 20, 80 minutes by default)."""
     if not USAGE_LIMIT.search(output):
         return None
     reset = RESETS_IN.search(output)
-    reset_s = int(reset.group(1)) * 3600 + int(reset.group(2)) * 60 + RESET_MARGIN_S if reset else 0
+    if reset is None or (reset.group(1) is None and reset.group(2) is None):
+        return RETRY_MIN_S * 4**retries
+    reset_s = int(reset.group(1) or 0) * 3600 + int(reset.group(2) or 0) * 60 + RESET_MARGIN_S
     return max(float(reset_s), RETRY_MIN_S)
 
 
@@ -303,8 +330,8 @@ def iso(epoch: float) -> str:
 def schedule_retry(inbox_id: str, info: dict, delay: float) -> bool:
     """Keeps the envelope of a usage-limited run to run again after `delay`. One file per envelope, so
     a message has at most one pending retry; false (logged) when the retries or the age run out."""
-    envelope, retries = info.get('envelope'), info.get('retries', 0)
-    if not valid_entry({'id': inbox_id, 'envelope': envelope}) or not isinstance(retries, int):
+    envelope, retries = info.get('envelope'), retries_of(info)
+    if not valid_entry({'id': inbox_id, 'envelope': envelope}):
         log(f'{inbox_id} hit the usage limit, but its envelope is unknown; not retried')
         return False
     if retries >= RETRY_MAX:
@@ -314,8 +341,9 @@ def schedule_retry(inbox_id: str, info: dict, delay: float) -> bool:
     if next_at - float(envelope['ts']) > RETRY_MAX_AGE_S:
         log(f'{inbox_id} hit the usage limit; a retry at {iso(next_at)} would be too late; giving up')
         return False
-    retry_path(envelope).write_text(
-        json.dumps({'id': inbox_id, 'envelope': envelope, 'retries': retries + 1, 'next_at': next_at})
+    write_private(
+        retry_path(envelope),
+        json.dumps({'id': inbox_id, 'envelope': envelope, 'retries': retries + 1, 'next_at': next_at}),
     )
     log(f'{inbox_id} hit the usage limit; retry {retries + 1}/{RETRY_MAX} at {iso(next_at)}')
     return True
@@ -436,15 +464,23 @@ class Runs:
             if not (pid > 0 and stamp and pid_alive(pid) and process_stamp(pid) == stamp):
                 # Dead — or worse, a reused pid belonging to someone else after a reboot. Record the
                 # run with its original timings and free the slot; the redelivery starts it fresh.
-                if started_at:
-                    record_run(slot.name, wait_s, 'lost', time.time() - started_at)
-                    log(f'run {slot.name} died before this runner started; recorded as lost')
+                run_info, output = read_run_info(slot), read_output(slot)
+                # Its entry is already acked, so nothing redelivers a run that hit the usage limit.
+                delay = usage_limit_delay(
+                    (output or b'').decode('utf-8', 'replace'), retries_of(run_info)
+                )
+                retrying = delay is not None and schedule_retry(slot.name, run_info, delay)
                 marker = read_marker(marker_key)
-                if marker is not None and marker.get('state') == 'started':
+                if retrying:
+                    write_marker(marker_key, {**(marker or {}), 'state': 'retry'})
+                elif marker is not None and marker.get('state') == 'started':
                     # Its "started" marker points at the run just rejected; leaving it would ack the
                     # redelivery without a run whenever that pid is alive again.
                     (HANDLED / marker_key).unlink(missing_ok=True)
-                collect_output(slot, slot.name, read_run_info(slot))
+                if started_at:
+                    record_run(slot.name, wait_s, 'lost', time.time() - started_at)
+                    log(f'run {slot.name} died before this runner started; recorded as lost')
+                append_output(slot.name, run_info, output)
                 clear_slot(slot)
                 continue
             if read_marker(marker_key) is None:
@@ -463,8 +499,7 @@ class Runs:
             # this process started measure from the monotonic clock.
             duration = time.time() - started if isinstance(proc, AdoptedProc) else time.monotonic() - started
             slot = ACTIVE / inbox_id
-            info = read_run_info(slot)
-            output = collect_output(slot, inbox_id, info)
+            info, output = read_run_info(slot), read_output(slot)
             if isinstance(proc, AdoptedProc):
                 outcome = 'adopted:exit'
             elif rc == 0:
@@ -475,19 +510,27 @@ class Runs:
                 outcome = 'timeout'
             else:
                 outcome = f'failed:{rc}'
-            # An adopted run's exit code is unknown, but its output still names a usage limit.
-            delay = None if outcome == 'done' else usage_limit_delay(output)
+            # A timeout is not retried, whatever it printed. An adopted run's exit code is unknown,
+            # but its output still names a usage limit.
+            delay = None
+            if outcome.startswith('failed:') or outcome == 'adopted:exit':
+                delay = usage_limit_delay(
+                    (output or b'').decode('utf-8', 'replace'), retries_of(info)
+                )
             if delay is not None:
                 outcome = 'usage_limit'
-            record_run(inbox_id, wait_s, outcome, duration)
-            log(f'run {inbox_id} {outcome} after {duration:.1f}s')
+            # The durable effects come first and the slot goes last: a crash in between leaves a dead
+            # slot that the next runner settles the same way (see __init__), never a lost retry.
             retrying = delay is not None and schedule_retry(inbox_id, info, delay)
+            if outcome == 'done':
+                # Only a clean finish earns the reaction; main() sends the ack, outside the slot wait.
+                write_private(DONE_ACKS / inbox_id, '')
             marker = read_marker(marker_key)
             if marker is not None:
                 write_marker(marker_key, {**marker, 'state': 'retry' if retrying else 'done'})
-            if outcome == 'done':
-                # Only a clean finish earns the reaction; main() sends the ack, outside the slot wait.
-                (DONE_ACKS / inbox_id).write_text('')
+            record_run(inbox_id, wait_s, outcome, duration)
+            log(f'run {inbox_id} {outcome} after {duration:.1f}s')
+            append_output(inbox_id, info, output)
             clear_slot(slot)
             del self.children[proc]
 
@@ -517,10 +560,12 @@ class Runs:
             raise ValueError(f'inbox id escapes the slot directory: {inbox_id!r}')
         slot.mkdir(parents=True, exist_ok=True)
         started = datetime.now(timezone.utc).isoformat()
+        prompt = PROMPT.format(file=envelope_file, channel=channel) + (RETRY_NOTE if retries else '')
         try:
-            with (slot / 'out.log').open('wb') as out:
+            out_fd = os.open(slot / 'out.log', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(out_fd, 'wb') as out:
                 proc = subprocess.Popen(
-                    droid_command(PROMPT.format(file=envelope_file, channel=channel)),
+                    droid_command(prompt),
                     stdout=out,
                     stderr=subprocess.STDOUT,
                     env=child_env,
@@ -532,7 +577,8 @@ class Runs:
             raise
         # run.json proves the run's identity (a reused pid after a reboot must not be adopted), keeps
         # its original timings for a future runner's reap, and the envelope for a usage-limit retry.
-        (slot / 'run.json').write_text(
+        write_private(
+            slot / 'run.json',
             json.dumps(
                 {
                     'pid': proc.pid,
@@ -543,7 +589,7 @@ class Runs:
                     'envelope': envelope,
                     'retries': retries,
                 }
-            )
+            ),
         )
         write_marker(handled_key(envelope), {'pid': proc.pid, 'state': 'started'})
         self.children[proc] = (inbox_id, handled_key(envelope), time.monotonic(), max(wait_s, 0.0))
@@ -570,18 +616,30 @@ def ack(bridge: Bridge, inbox_id: str, picked_up: bool = False) -> bool:
 
 
 def send_done_acks(bridge: Bridge) -> None:
-    """The picked-up acks of cleanly finished runs (the reaction). A failed one stays for the next
-    loop until Tundish has swept the message's note, after which it could react nowhere."""
+    """The picked-up acks of cleanly finished runs (the reaction). One that fails on the network or a
+    5xx stays for the next loop, until the message is older than Tundish keeps its note; a 4xx will
+    never succeed and is dropped."""
     for path in sorted(DONE_ACKS.iterdir()):
-        try:
-            stale = path.stat().st_mtime < time.time() - DONE_ACK_KEEP_S
-        except OSError:
-            continue
-        if not ID_PATTERN.match(path.name) or stale:
-            log(f'dropping the picked-up ack for {path.name}: invalid or too old to react')
+        if not ID_PATTERN.match(path.name):
+            log(f'dropping {path.name} from done-acks: not an inbox id')
             path.unlink(missing_ok=True)
             continue
-        if not ack(bridge, path.name, picked_up=True):
+        message_ts = float(path.name.rsplit(':', 1)[1])
+        if time.time() - message_ts > DONE_ACK_MAX_AGE_S:
+            log(f'dropping the picked-up ack for {path.name}: too old to react')
+            path.unlink(missing_ok=True)
+            continue
+        try:
+            call_bridge(bridge.url, bridge.token, 'POST', '/inbox/ack', {'id': path.name, 'picked_up': True})
+        except urlerror.HTTPError as exc:
+            if 400 <= exc.code < 500:
+                log(f'dropping the picked-up ack for {path.name}: Tundish answered {exc.code}')
+                path.unlink(missing_ok=True)
+                continue
+            log(f'picked-up ack {path.name} failed: {exc}; retrying next loop')
+            return
+        except (urlerror.URLError, TimeoutError, ValueError) as exc:
+            log(f'picked-up ack {path.name} failed: {exc}; retrying next loop')
             return  # Tundish is unreachable; the rest wait for the next loop.
         path.unlink(missing_ok=True)
 
@@ -610,6 +668,11 @@ def run_due_retries(runs: Runs, channel: str) -> None:
         if not valid_entry({'id': inbox_id, 'envelope': envelope}) or path != retry_path(envelope):
             drop_retry(path, None, 'invalid')
             continue
+        marker = read_marker(handled_key(envelope))
+        if marker is not None and marker.get('state') != 'retry':
+            # The retry already started (a crash came between its start and this file's removal).
+            drop_retry(path, None, 'it already ran')
+            continue
         now = time.time()
         if now - float(envelope['ts']) > RETRY_MAX_AGE_S:
             drop_retry(path, handled_key(envelope), 'the message is too old')
@@ -617,7 +680,8 @@ def run_due_retries(runs: Runs, channel: str) -> None:
         if next_at > now:
             continue
         runs.reap()
-        if len(runs.children) >= SLOTS:
+        # Retries leave a slot free for new messages, the latency-sensitive ones (unless there is one).
+        if len(runs.children) >= max(SLOTS - 1, 1):
             return
         try:
             envelope_file = write_envelope(envelope)
@@ -632,7 +696,7 @@ def run_due_retries(runs: Runs, channel: str) -> None:
         except (OSError, ValueError) as exc:
             envelope_file.unlink(missing_ok=True)
             log(f'could not start the retry of {inbox_id}: {exc}; trying again in {RETRY_MIN_S:g}s')
-            path.write_text(json.dumps({**item, 'next_at': now + RETRY_MIN_S}))
+            write_private(path, json.dumps({**item, 'next_at': now + RETRY_MIN_S}))
             continue
         path.unlink(missing_ok=True)
         log(f'retry {retries}/{RETRY_MAX} of {inbox_id} started')

@@ -6,7 +6,7 @@ import {PICKED_UP_REACTION, RELAY_ACCEPTED_REACTION} from '@domain/notices'
 import type {RouteDecision} from '@domain/route'
 import {DEFAULT_TIMING, deliver} from '@application/deliver'
 import {ackCall, listCall, memoryInboxRows, noteAckCall, putCall, sqlInboxRows} from '@infrastructure/inbox-queue'
-import {INBOX_TTL_SECONDS, inboxId, validInboxId} from '@infrastructure/inbox-store'
+import {INBOX_TTL_SECONDS, inboxId, PICKUP_TTL_SECONDS, validInboxId} from '@infrastructure/inbox-store'
 import {webApiClient} from '@infrastructure/slack-client'
 
 import worker from '../src/index'
@@ -363,12 +363,20 @@ describe('the pickup reaction', () => {
     expect(reactions()).toEqual([])
   })
 
-  test('noted instant acks expire with the inbox entries', () => {
+  test('noted instant acks outlive the entries, for a run retried after the usage limit, then expire', () => {
     const queue = fakeInboxQueue()
-    noteAckCall(queue.rows, 'C000TEST', TOP_TS, ACK_TS, NOW_MS - INBOX_TTL_SECONDS * 1000 - 1_000)
-    // Any later put or list sweeps both.
-    listCall(queue.rows, undefined, NOW_MS)
-    expect(ackCall(queue.rows, id(NOW_MS, TOP_TS), true, NOW_MS)).toEqual({kind: 'waiting'})
+    const written = putCall(queue.rows, 'C000TEST', TOP_TS, JSON.stringify(envelope()), NOW_MS)
+    noteAckCall(queue.rows, 'C000TEST', TOP_TS, ACK_TS, NOW_MS)
+    // Six hours on, the entry is long gone but a retried run's picked-up ack still reacts.
+    const sixHours = NOW_MS + 6 * 60 * 60 * 1000
+    expect(listCall(queue.rows, undefined, sixHours)).toEqual([])
+    expect(ackCall(queue.rows, written, true, sixHours)).toEqual({kind: 'react', ackTs: ACK_TS})
+
+    const other = fakeInboxQueue()
+    noteAckCall(other.rows, 'C000TEST', TOP_TS, ACK_TS, NOW_MS - PICKUP_TTL_SECONDS * 1000 - 1_000)
+    // Any later put or list sweeps it.
+    listCall(other.rows, undefined, NOW_MS)
+    expect(ackCall(other.rows, id(NOW_MS, TOP_TS), true, NOW_MS)).toEqual({kind: 'waiting'})
   })
 })
 
@@ -402,9 +410,15 @@ describe('the SQLite rows', () => {
       const late = putCall(rows, 'C000TEST', '1764092400.000500', '{}', NOW_MS)
       expect(ackCall(rows, late, true, NOW_MS)).toEqual({kind: 'waiting'})
       expect(noteAckCall(rows, 'C000TEST', '1764092400.000500', '1764092401.000600', NOW_MS)).toBe(true)
-      // States are swept with the entries.
+      // Entries are swept after an hour, pickup states only after PICKUP_TTL_SECONDS.
       noteAckCall(rows, 'C000TEST', '1764092400.000700', '1764092401.000800', NOW_MS)
+      noteAckCall(rows, 'C000TEST', '1764092400.000900', '1764092401.000950', NOW_MS)
       expect(listCall(rows, undefined, NOW_MS + INBOX_TTL_SECONDS * 1000 + 1_000)).toEqual([])
+      expect(ackCall(rows, id(NOW_MS, '1764092400.000900'), true, NOW_MS)).toEqual({
+        kind: 'react',
+        ackTs: '1764092401.000950',
+      })
+      expect(listCall(rows, undefined, NOW_MS + PICKUP_TTL_SECONDS * 1000 + 1_000)).toEqual([])
       expect(ackCall(rows, id(NOW_MS, '1764092400.000700'), true, NOW_MS)).toEqual({kind: 'waiting'})
       // The high-water mark still bounds allocation after the sweep.
       expect(putCall(rows, 'C000TEST', TS, '{}', NOW_MS - 5_000) > late).toBe(true)

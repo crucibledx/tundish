@@ -1,15 +1,5 @@
 import {execSync} from 'node:child_process'
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs'
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {homedir, tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, describe, expect, test} from 'bun:test'
@@ -42,6 +32,9 @@ const entry = (ms: number, user: string) => {
   const ts = `${String(ms).slice(0, 10)}.000100`
   return {id: inboxId(ms, ts), envelope: envelope(user, ts)}
 }
+// A minute before the suite started: a finished run's picked-up ack is sent only for a recent message.
+const RECENT_MS = Math.floor(Date.now() / 1000) * 1000 - 60_000
+const recent = (offsetS: number, user = NAZAR) => entry(RECENT_MS + offsetS * 1000, user)
 
 /** The run.json a live run leaves in its slot; the stamp ties the pid to this boot's process. */
 const runFile = (pid: number, waitS: number, stamp?: string) =>
@@ -75,6 +68,8 @@ fcntl.flock(lock, fcntl.LOCK_UN)
 path = re.search(r'\\S*fastlane-\\S+\\.json', sys.argv[-1]).group(0)
 with open(os.path.join(state, 'envelopes.jsonl'), 'a') as fh:
     fh.write(open(path).read().strip() + '\\n')
+with open(os.path.join(state, 'prompts.jsonl'), 'a') as fh:
+    fh.write(json.dumps(sys.argv[-1]) + '\\n')
 json.dump(
     {
         'auth': os.environ.get('FAST_LANE_TEST_AUTH'),
@@ -103,12 +98,14 @@ describe('fast-lane runner', () => {
   let requests: Request[]
   let acksToFail: number
   let pickedUpAcksToFail: number
+  let pickedUpAckStatus: number
 
   const setup = (entries: unknown[] | string, env: Record<string, string> = {}) => {
     dir = mkdtempSync(join(tmpdir(), 'fast-lane-test-'))
     requests = []
     acksToFail = 0
     pickedUpAcksToFail = 0
+    pickedUpAckStatus = 500
     server = Bun.serve({
       port: 0,
       fetch: async (req) => {
@@ -126,10 +123,13 @@ describe('fast-lane runner', () => {
         }
         if (url.pathname === '/inbox/ack' && req.method === 'POST') {
           const pickedUp = (JSON.parse(requests[requests.length - 1]?.body ?? '{}') as {picked_up?: boolean}).picked_up
-          if (acksToFail > 0 || (pickedUp === true && pickedUpAcksToFail > 0)) {
-            if (acksToFail > 0) acksToFail -= 1
-            else pickedUpAcksToFail -= 1
+          if (acksToFail > 0) {
+            acksToFail -= 1
             return new Response('{}', {status: 500})
+          }
+          if (pickedUp === true && pickedUpAcksToFail > 0) {
+            pickedUpAcksToFail -= 1
+            return new Response('{}', {status: pickedUpAckStatus})
           }
           return Response.json({ok: true})
         }
@@ -152,8 +152,9 @@ describe('fast-lane runner', () => {
       failAcks: (n: number) => {
         acksToFail = n
       },
-      failPickedUpAcks: (n: number) => {
+      failPickedUpAcks: (n: number, status = 500) => {
         pickedUpAcksToFail = n
+        pickedUpAckStatus = status
       },
       env: {
         ...process.env,
@@ -195,7 +196,7 @@ describe('fast-lane runner', () => {
   })
 
   test('polls with the bearer token, runs Nazar entries, acks everything, advances the cursor', async () => {
-    const entries = [entry(1764092400000, 'U000TESTSOMEONE'), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
+    const entries = [recent(0, 'U000TESTSOMEONE'), recent(1), recent(2)]
     const {env, state, droidState} = setup(entries)
     await runOnce(env)
 
@@ -269,7 +270,7 @@ describe('fast-lane runner', () => {
   })
 
   test('an acked duplicate (already handled) spawns no second run', async () => {
-    const first = entry(1764092400000, NAZAR)
+    const first = recent(0)
     const {env, droidState} = setup([first, first])
     await runOnce(env)
     const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
@@ -305,7 +306,7 @@ describe('fast-lane runner', () => {
   })
 
   test('a redelivery after a crash between spawn and ack is acked from the handled marker, never re-run', async () => {
-    const first = entry(1764092400000, NAZAR)
+    const first = recent(0)
     const {env, state, droidState, failAcks} = setup([first])
     failAcks(1) // the crash window: the run is live but the ack fails, so the entry comes back
     await runOnce(env)
@@ -583,7 +584,7 @@ describe('fast-lane runner', () => {
   })
 
   test('a rejected slot loses its started marker, so the redelivery runs again', async () => {
-    const adopted = entry(1764092400000, NAZAR)
+    const adopted = recent(0)
     const {env, state, droidState} = setup([adopted])
     // Crash after the marker write, before the ack; the reboot reused the pid for this process.
     const slot = join(state, 'active', adopted.id)
@@ -883,6 +884,12 @@ describe('fast-lane runner', () => {
       expect(runsOf(state).map((run) => run.outcome)).toEqual(['usage_limit', 'done'])
       expect(markerOf(state, first).state).toBe('done')
       expect(acks().filter((body) => body.picked_up === true)).toEqual([{id: first.id, picked_up: true}])
+      // Only the retry is told an earlier attempt may already have answered.
+      const prompts = readFileSync(join(droidState, 'prompts.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as string)
+      expect(prompts.map((prompt) => prompt.includes('This is a retry'))).toEqual([false, true])
     })
 
     test('the retry waits for the reset the 402 names, plus a minute', async () => {
@@ -953,6 +960,19 @@ describe('fast-lane runner', () => {
       expect(acks().map((body) => body.picked_up)).toEqual([undefined])
     })
 
+    test('a retry file left behind by a retry that already started is dropped, never run twice', async () => {
+      const first = fresh()
+      const {env, state, droidState} = setup([])
+      writeRetry(state, first, 0)
+      mkdirSync(join(state, 'handled'), {recursive: true})
+      writeFileSync(join(state, 'handled', `${CHANNEL}-${first.envelope.ts}`), JSON.stringify({pid: 1, state: 'done'}))
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('it already ran')
+      expect(droidRuns(droidState)).toBe(0)
+      expect(existsSync(retryFile(state, first))).toBe(false)
+    })
+
     test('the STOP file holds a due retry', async () => {
       const first = fresh()
       const {env, state, droidState} = setup([])
@@ -994,14 +1014,120 @@ describe('fast-lane runner', () => {
       expect(acks().map((body) => body.picked_up)).toEqual([undefined, true, true])
     })
 
-    test('a picked-up ack older than the instant-ack note is dropped, never sent', async () => {
+    test('a retry leaves one of two slots free for new messages', async () => {
+      const first = fresh(60)
+      const next = fresh()
+      const {env, state, droidState} = setup([next])
+      // One slot is held by a live survivor of a previous runner; the other stays for the new message.
+      const survivor = join(state, 'active', '1764092399000:C000TESTFASTLANE:1764092399.000100')
+      mkdirSync(survivor, {recursive: true})
+      writeFileSync(join(survivor, 'run.json'), runFile(process.pid, 1))
+      writeRetry(state, first, 0)
+      await runOnce(env)
+
+      expect(droidRuns(droidState)).toBe(1)
+      const seen = readFileSync(join(droidState, 'envelopes.jsonl'), 'utf8').trim().split('\n')
+      expect(seen.map((line) => JSON.parse(line).ts)).toEqual([next.envelope.ts])
+      expect(existsSync(retryFile(state, first))).toBe(true)
+    })
+
+    test('an adopted run that exits at the usage limit is retried', async () => {
+      const adopted = fresh(30)
+      const {env, state} = setup([fresh()], {FAKE_DROID_SLEEP: '1.5'})
+      // A survivor of the previous runner whose output names the 402; it exits while this runner's own run lasts.
+      const survivor = Bun.spawn(['sleep', '0.5'])
+      const slot = join(state, 'active', adopted.id)
+      mkdirSync(slot, {recursive: true})
+      writeFileSync(
+        join(slot, 'run.json'),
+        JSON.stringify({
+          pid: survivor.pid,
+          stamp: execSync(`ps -o lstart= -p ${survivor.pid}`).toString().trim(),
+          started_at: Date.now() / 1000 - 2,
+          wait_s: 1,
+          envelope: adopted.envelope,
+          retries: 0,
+        }),
+      )
+      writeFileSync(join(slot, 'out.log'), LIMIT_ERROR)
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain(`adopted run ${adopted.id}`)
+      expect(runsOf(state).find((run) => (run as {id?: string}).id === adopted.id)?.outcome).toBe('usage_limit')
+      expect(JSON.parse(readFileSync(retryFile(state, adopted), 'utf8'))).toMatchObject({id: adopted.id, retries: 1})
+      expect(markerOf(state, adopted).state).toBe('retry')
+      expect(acks().filter((body) => body.id === adopted.id)).toEqual([])
+    })
+
+    test('a run that died at the usage limit while the runner was down is retried at startup', async () => {
+      const lost = fresh(30)
+      const {env, state, droidState} = setup([])
+      const slot = join(state, 'active', lost.id)
+      mkdirSync(slot, {recursive: true})
+      writeFileSync(
+        join(slot, 'run.json'),
+        JSON.stringify({
+          ...JSON.parse(runFile(process.pid, 1, 'bogus-stamp-from-before-the-reboot')),
+          envelope: lost.envelope,
+          retries: 0,
+        }),
+      )
+      writeFileSync(join(slot, 'out.log'), LIMIT_ERROR)
+      mkdirSync(join(state, 'handled'), {recursive: true})
+      writeFileSync(
+        join(state, 'handled', `${CHANNEL}-${lost.envelope.ts}`),
+        JSON.stringify({pid: 1, state: 'started'}),
+      )
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('recorded as lost')
+      expect(droidRuns(droidState)).toBe(0)
+      expect(JSON.parse(readFileSync(retryFile(state, lost), 'utf8'))).toMatchObject({id: lost.id, retries: 1})
+      expect(markerOf(state, lost).state).toBe('retry')
+      expect(readFileSync(join(state, 'exec.log'), 'utf8')).toContain('402')
+      expect(readdirSync(join(state, 'active'))).toEqual([])
+    })
+
+    test('a dead run from before run files kept the envelope is not retried, and its redelivery runs', async () => {
+      const lost = fresh(30)
+      const {env, state} = setup([])
+      const slot = join(state, 'active', lost.id)
+      mkdirSync(slot, {recursive: true})
+      writeFileSync(join(slot, 'run.json'), runFile(process.pid, 1, 'bogus-stamp-from-before-the-reboot'))
+      writeFileSync(join(slot, 'out.log'), LIMIT_ERROR)
+      mkdirSync(join(state, 'handled'), {recursive: true})
+      writeFileSync(
+        join(state, 'handled', `${CHANNEL}-${lost.envelope.ts}`),
+        JSON.stringify({pid: 1, state: 'started'}),
+      )
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('its envelope is unknown; not retried')
+      expect(readdirSync(join(state, 'retry'))).toEqual([])
+      expect(existsSync(join(state, 'handled', `${CHANNEL}-${lost.envelope.ts}`))).toBe(false)
+    })
+
+    test('a picked-up ack that Tundish rejects with a 4xx is dropped, never resent', async () => {
       const first = fresh()
+      const entries = [first]
+      const {env, state, failPickedUpAcks} = setup(entries)
+      failPickedUpAcks(1, 404)
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('Tundish answered 404')
+      expect(readdirSync(join(state, 'done-acks'))).toEqual([])
+      entries.length = 0
+      await runOnce(env)
+      expect(acks().map((body) => body.picked_up)).toEqual([undefined, true])
+    })
+
+    test('a picked-up ack older than the instant-ack note is dropped, never sent', async () => {
+      const first = fresh(9 * 60 * 60)
       const {env, state} = setup([])
       mkdirSync(join(state, 'done-acks'), {recursive: true})
       const pending = join(state, 'done-acks', first.id)
+      // The file is new; the age that counts is the message's (Tundish drops its note 8 hours after it).
       writeFileSync(pending, '')
-      const twoHoursAgo = Date.now() / 1000 - 2 * 60 * 60
-      utimesSync(pending, twoHoursAgo, twoHoursAgo)
       const stdout = await runOnce(env)
 
       expect(stdout).toContain('too old to react')
@@ -1016,14 +1142,18 @@ describe('fast-lane runner', () => {
         'm = importlib.util.module_from_spec(spec)',
         'spec.loader.exec_module(m)',
         `cases = ${JSON.stringify([
-          LIMIT_ERROR,
-          LIMIT_ERROR.replace('0h 0min', '0h 30min'),
-          LIMIT_ERROR.replace('0h 0min', '4h 59min'),
-          "Error during droid execution: 402 You've reached your usage limit.",
-          'Error during droid execution: 500 internal error',
-          'resets in 1h 0min, but no 402',
+          [LIMIT_ERROR, 0],
+          [LIMIT_ERROR.replace('0h 0min', '0h 30min'), 0],
+          [LIMIT_ERROR.replace('0h 0min', '4h 59min'), 2],
+          [LIMIT_ERROR.replace('0h 0min', '45min'), 0],
+          [LIMIT_ERROR.replace('0h 0min', '2h'), 0],
+          ["Error during droid execution: 402 You've reached your usage limit.", 0],
+          ["Error during droid execution: 402 You've reached your usage limit.", 1],
+          ["Error during droid execution: 402 You've reached your usage limit.", 2],
+          ['Error during droid execution: 500 internal error', 0],
+          ['resets in 1h 0min, but no 402', 0],
         ])}`,
-        'print(json.dumps([m.usage_limit_delay(c) for c in cases]))',
+        'print(json.dumps([m.usage_limit_delay(c, r) for c, r in cases]))',
       ].join('\n')
       const proc = Bun.spawn(['/usr/bin/python3', '-c', script], {
         env: {...process.env, FAST_LANE_TIMEOUT_CMD: ''},
@@ -1037,7 +1167,19 @@ describe('fast-lane runner', () => {
       ])
       expect(stderr).toBe('')
       expect(exitCode).toBe(0)
-      expect(JSON.parse(stdout)).toEqual([300, 1860, 4 * 3600 + 59 * 60 + 60, 300, null, null])
+      expect(JSON.parse(stdout)).toEqual([
+        300,
+        1860,
+        4 * 3600 + 59 * 60 + 60,
+        45 * 60 + 60,
+        2 * 3600 + 60,
+        // No readable reset: the wait grows with each retry.
+        300,
+        1200,
+        4800,
+        null,
+        null,
+      ])
     })
   })
 })
