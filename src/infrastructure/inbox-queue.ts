@@ -3,7 +3,14 @@ import {DurableObject} from 'cloudflare:workers'
 import type {Envelope} from '@domain/envelope'
 
 import type {Env} from './env'
-import {INBOX_PAGE_SIZE, INBOX_TTL_SECONDS, type InboxEntry, inboxId, inboxMessage} from './inbox-store'
+import {
+  INBOX_PAGE_SIZE,
+  INBOX_TTL_SECONDS,
+  type InboxEntry,
+  inboxId,
+  inboxMessage,
+  PICKUP_TTL_SECONDS,
+} from './inbox-store'
 
 /**
  * The rows behind the inbox; the Durable Object adapts its SQLite storage to this, tests use the
@@ -14,8 +21,8 @@ export type InboxRows = {
   upsert(id: string, envelope: string, createdMs: number): void
   after(since: string | undefined, limit: number): {id: string; envelope: string}[]
   remove(id: string): void
-  /** Drops entries and pickup notes older than createdMs. */
-  removeBefore(createdMs: number): void
+  /** Drops entries created before entriesMs and pickup states last changed before pickupsMs. */
+  removeBefore(entriesMs: number, pickupsMs: number): void
   /** The largest id stored; the high-water mark putCall allocates from. */
   maxId(): string | undefined
   /** One pickup state per message, keyed `<channel>:<ts>`; createdMs is when it last changed. */
@@ -29,6 +36,10 @@ export type InboxRows = {
  */
 export type Pickup = {kind: 'ack'; ackTs: string} | {kind: 'picked_up'} | {kind: 'reacted'}
 
+function sweep(rows: InboxRows, nowMs: number): void {
+  rows.removeBefore(nowMs - INBOX_TTL_SECONDS * 1000, nowMs - PICKUP_TTL_SECONDS * 1000)
+}
+
 /**
  * Allocates the entry id inside the object. Callers race their writes in from concurrent requests, so
  * an id taken from a caller's clock could land after a later id was already listed and acked, and the
@@ -37,7 +48,7 @@ export type Pickup = {kind: 'ack'; ackTs: string} | {kind: 'picked_up'} | {kind:
  * expiry sweep reads back.
  */
 export function putCall(rows: InboxRows, channel: string, ts: string, envelope: string, nowMs: number): string {
-  rows.removeBefore(nowMs - INBOX_TTL_SECONDS * 1000)
+  sweep(rows, nowMs)
   const top = rows.maxId()
   let ms = nowMs
   if (top !== undefined && inboxId(ms, channel, ts) <= top) ms = Number(top.slice(0, top.indexOf(':'))) + 1
@@ -47,7 +58,7 @@ export function putCall(rows: InboxRows, channel: string, ts: string, envelope: 
 }
 
 export function listCall(rows: InboxRows, since: string | undefined, nowMs: number): InboxEntry[] {
-  rows.removeBefore(nowMs - INBOX_TTL_SECONDS * 1000)
+  sweep(rows, nowMs)
   return rows.after(since, INBOX_PAGE_SIZE).map((row) => ({id: row.id, envelope: JSON.parse(row.envelope) as Envelope}))
 }
 
@@ -56,7 +67,7 @@ export function listCall(rows: InboxRows, since: string | undefined, nowMs: numb
  * runner's pickup already arrived (the inbox write races the instant ack): the caller then reacts now.
  */
 export function noteAckCall(rows: InboxRows, channel: string, ts: string, ackTs: string, nowMs: number): boolean {
-  rows.removeBefore(nowMs - INBOX_TTL_SECONDS * 1000)
+  sweep(rows, nowMs)
   const key = `${channel}:${ts}`
   const state = rows.getPickup(key)
   if (state?.kind === 'reacted') return false
@@ -118,9 +129,9 @@ export function memoryInboxRows(): InboxRows {
     remove: (id) => {
       entries.delete(id)
     },
-    removeBefore: (createdMs) => {
-      for (const [id, entry] of [...entries]) if (entry.createdMs < createdMs) entries.delete(id)
-      for (const [key, row] of [...pickups]) if (row.createdMs < createdMs) pickups.delete(key)
+    removeBefore: (entriesMs, pickupsMs) => {
+      for (const [id, entry] of [...entries]) if (entry.createdMs < entriesMs) entries.delete(id)
+      for (const [key, row] of [...pickups]) if (row.createdMs < pickupsMs) pickups.delete(key)
     },
     // The high-water mark outlives the entries: an acked or swept id must still bound allocation.
     maxId: () => high,
@@ -170,9 +181,9 @@ export function sqlInboxRows(sql: SqlStorage): InboxRows {
     remove: (id) => {
       sql.exec('DELETE FROM entries WHERE id = ?', id)
     },
-    removeBefore: (createdMs) => {
-      sql.exec('DELETE FROM entries WHERE created_ms < ?', createdMs)
-      sql.exec('DELETE FROM pickups WHERE created_ms < ?', createdMs)
+    removeBefore: (entriesMs, pickupsMs) => {
+      sql.exec('DELETE FROM entries WHERE created_ms < ?', entriesMs)
+      sql.exec('DELETE FROM pickups WHERE created_ms < ?', pickupsMs)
     },
     maxId: () => sql.exec<{value: string}>("SELECT value FROM meta WHERE key = 'max_id'").toArray()[0]?.value,
     setPickup: (key, pickup, createdMs) => {

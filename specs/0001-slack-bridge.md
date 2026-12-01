@@ -338,7 +338,8 @@ without changing what the pollers do.
   `put`, `list(after)`, `noteAck` and `ack` RPC methods. Serialized single-instance execution gives consistent reads and
   atomic writes with no list quota and no shared-key write rate limit, none of which a KV inbox can offer a
   15-second poller on the free plan. Entries are keyed `<13-digit ms>:<channel>:<ts>` → envelope JSON and swept
-  once they are an hour old, with the pickup states, on every `put`, `noteAck` and `list` (Durable Object storage has no TTL). `put` allocates the
+  once they are an hour old, and the pickup states once they are 8 hours old, on every `put`, `noteAck` and `list`
+  (Durable Object storage has no TTL). `put` allocates the
   id inside the object from a high-water mark, so the id order is the insertion order even when deliveries
   interleave; a caller never chooses an id, and the runner's cursor can never hide a late-arriving write.
 - `deliver()` taps every routed envelope into the inbox. The write starts with the delivery, is awaited with a
@@ -347,10 +348,11 @@ without changing what the pollers do.
 - `GET /inbox?since=<id>` (Bearer `BRIDGE_TOKEN`, like the ledger) returns `{ok, entries}` oldest first, ids
   strictly after `since`. A malformed `since` → 400, a store failure → 500 `list_failed`.
 - `POST /inbox/ack {id, picked_up?}` (same auth) deletes the entry; acking an unknown or expired id is still a 200,
-  so a retry after a crash never errors. `picked_up: true` means the runner started a run for the entry: after the
-  response, the Worker adds a `white_check_mark` reaction to the message's instant ack (tundish#33), so the thread
-  shows the pickup without a second text reply. `InboxQueue` keeps one pickup state per message (`<channel>:<ts>`),
-  swept with the entries: the instant ack's ts is noted when it is posted (a failed note is logged as `kv_limit`), and
+  so a retry after a crash never errors. `picked_up: true` means the runner's run for the entry finished cleanly
+  (tundish#35; it meant "started" before): after the response, the Worker adds a `white_check_mark` reaction to the
+  message's instant ack (tundish#33), so the thread shows the message was handled without a second text reply, and a
+  failed run never shows it. `InboxQueue` keeps one pickup state per message (`<channel>:<ts>`) for 8 hours, past
+  the runner's usage-limit retries (below), so a retry's picked-up ack still finds it: the instant ack's ts is noted when it is posted (a failed note is logged as `kv_limit`), and
   the first picked-up ack that finds it reacts and marks the message reacted. A reacted message never reacts again,
   so a retried or redelivered ack, or a duplicate entry with a second instant ack noted late, adds nothing. A
   picked-up ack that finds no note logs `ignored:no_instant_ack` and waits in its place: an instant ack noted later
@@ -358,11 +360,16 @@ without changing what the pollers do.
   plain ack only deletes the entry. There is never a text fallback; a failed `reactions.add` is logged as `failed` and
   never fails the ack.
 - `runner/fast-lane-runner.py` (stdlib Python, `runner/fast-lane-runner.md` for setup) polls every 15 s under a
-  LaunchAgent, runs only Nazar's envelopes through a local `droid exec` (two at a time, 300 s bound with a 10 s
-  kill grace), acks each entry once its run is live (`picked_up: true`), and keeps cursor, kill switch and run log in
-  `~/.workstream/fast-lane/`. Handled markers make redeliveries and runner restarts safe: a redelivered or
-  adopted run never executes twice. Everyone else's envelopes are acked and left to the workstream pollers. The
-  droid answers only status questions in the thread and posts no acknowledgment; the reaction is the pickup signal.
+  LaunchDaemon, runs only Nazar's envelopes through a local `droid exec` (two at a time, 300 s bound with a 10 s
+  kill grace), acks each entry once its run is live, acks it again with `picked_up: true` once the run exits 0, and
+  keeps cursor, kill switch and run log in `~/.workstream/fast-lane/`. Handled markers make redeliveries and runner
+  restarts safe: a redelivered or adopted run never executes twice. A run that fails with the Droid usage limit (a
+  402) runs again from a local copy of its envelope after the reset the error names (`resets in Xh Ymin`, plus a
+  minute; 5, 20, then 80 minutes when it names none), never sooner than 5 minutes after the failure, at most 3 more
+  times, and not for a message older than 6 hours; one pending retry per message, held by the kill switch, started
+  only while another run slot stays free for new messages. Any other failure, a timeout included, is recorded and
+  dropped. Everyone else's envelopes are acked and left to the workstream pollers. The droid answers
+  only status questions in the thread and posts no acknowledgment; the reaction is the handled signal.
 
 ### Deploy and secrets
 

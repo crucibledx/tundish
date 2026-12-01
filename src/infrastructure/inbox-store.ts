@@ -4,6 +4,11 @@ import type {AckOutcome} from './inbox-queue'
 
 /** Routed envelopes are pickup-able for one hour; the fast-lane runner polls every 15 seconds. */
 export const INBOX_TTL_SECONDS = 60 * 60
+/**
+ * A message's pickup state (its instant-ack note) outlives its entry: the runner retries a run cut off by the Droid
+ * usage limit for up to 6 hours after the message, and the retry's picked-up ack must still find the note.
+ */
+export const PICKUP_TTL_SECONDS = 8 * 60 * 60
 /** One page is plenty for a 15 s poller; the caller's cursor carries the rest to the next call. */
 export const INBOX_PAGE_SIZE = 100
 

@@ -3,10 +3,26 @@
 The worker half of the fast lane (see `specs/0001-slack-bridge.md`, "Fast-lane inbox") writes every routed
 envelope to a KV inbox. This runner polls that inbox from the Crucible Mac mini and hands Nazar's messages to a
 local `droid exec`, which answers a status question in the Slack thread within about a minute and forwards the
-message to the workstream's relay. The runner acks each entry it starts a run for with `picked_up: true`, and
-Tundish then adds a `white_check_mark` reaction to its instant ack ("Got it, routed to …"), so the thread shows the
-pickup without a second text reply; a redelivery of a run it started is acked the same way, and Tundish reacts at
-most once. Messages from anyone else are acked without `picked_up` and left to the workstream pollers.
+message to the workstream's relay. The runner acks each entry once its run is live, which removes it from the inbox.
+When the run exits cleanly it acks the entry again with `picked_up: true`, and Tundish then adds a
+`white_check_mark` reaction to its instant ack ("Got it, routed to …"): the reaction means the fast lane handled the
+message, so a failed run never shows it, and Tundish reacts at most once. Messages from anyone else are acked without
+`picked_up` and left to the workstream pollers.
+
+A run that fails because the Droid account hit its usage limit (`droid exec` prints a `402 … usage limit (resets in
+Xh Ymin)` error) is not lost: the runner keeps its envelope in `retry/` and runs it again after the reset the error
+names plus a minute (5, 20, then 80 minutes when it names none), never sooner than 5 minutes after the failure
+(`FAST_LANE_RETRY_MIN_S`), at most 3 more times (`FAST_LANE_RETRY_MAX`), and never for a message older than 6 hours
+(`FAST_LANE_RETRY_MAX_AGE_S`, one full limit window). Each decision is logged in `runner.log`. A retry starts only
+while another run slot stays free for new messages (with `FAST_LANE_SLOTS=1`, on the free slot) and never while
+`STOP` is present; it never blocks polling. The retry's prompt says an earlier attempt may already have answered,
+so the droid reads the thread before posting. A run found dead at startup is checked the same way unless the previous
+runner had already settled it, and its wait counts from when it failed, not from the restart. Any other failure, a timeout included, is recorded in `runs.jsonl`
+and dropped, as before.
+
+What the reaction does not cover: a run a previous runner started and this one adopted after a restart has no
+known exit code, so it never reacts (its output is still checked for the usage limit). A run whose forward to the
+relay failed still exits 0 and reacts; the droid posts the "Couldn't reach" line in the thread instead.
 
 ## What it needs
 
@@ -83,12 +99,24 @@ State lives in `~/.workstream/fast-lane/`:
   (pid, process start stamp, original start time and wait). After a crash or replacement the runner
   adopts the survivors it finds here — but only when pid _and_ start stamp match, so a pid reused
   after a reboot is never adopted — and records the rest as `lost` with their original timings.
-- `handled/` — one marker per envelope (`{pid, state}`), so a redelivery is acked without re-running and
-  a crash between spawn and ack never re-runs the message; markers are swept after two days.
+- `handled/` — one marker per envelope (`{pid, state}`: `started`, `retry` while a usage-limit retry waits,
+  `done`), so a redelivery is acked without re-running and a crash between spawn and ack never re-runs the
+  message; markers are swept after two days.
+- `retry/` — one file per envelope waiting to run again after the usage limit resets (`<channel>-<ts>.json`:
+  inbox id, envelope, retry number, `next_at`). Delete a file to cancel its retry.
+- `done-acks/` — finished runs whose `picked_up` ack has not reached Tundish yet; resent every loop (not while
+  `STOP` is present), dropped on a 4xx answer and once the message is 8 hours old, when Tundish has swept the
+  instant-ack note it would react on.
+
+The state files that hold message text (`handled/`, `retry/`, `active/*/run.json` and `out.log`) are written
+owner-only (0600), and markers and retry files are replaced atomically.
+
 - `runs.jsonl` — one line per run: `wait_s` (Slack message to run start, the latency we care about),
-  `outcome` (`done`, `timeout`, `failed:<rc>`, plus `adopted:exit` for a run a previous runner
-  started and `lost` for one that died before this runner could adopt it), `duration_s`.
-- `exec.log` — droid output per run; `runner.log` — the runner's own stdout via the LaunchDaemon.
+  `outcome` (`done`, `timeout`, `failed:<rc>`, `usage_limit` for a run that hit the Droid usage limit, plus
+  `adopted:exit` for a run a previous runner started and `lost` for one that died before this runner could adopt
+  it), `duration_s`. A retried message has one line per attempt.
+- `exec.log` — droid output, one block per run, appended when the run ends (a live run writes to
+  `active/<id>/out.log`); `runner.log` — the runner's own stdout via the LaunchDaemon.
 
 Logs: `tail -f ~/.workstream/fast-lane/runner.log`. Stop with
 `sudo launchctl bootout system/com.crucible.fast-lane-runner`; start again with the bootstrap command above.
@@ -99,5 +127,6 @@ Every path and command is an environment variable: `FAST_LANE_STATE_DIR`, `FAST_
 `FAST_LANE_POLL_S`, `FAST_LANE_SLOTS`, `FAST_LANE_NAZAR`, `FAST_LANE_DROID_CMD` (the whole droid command line,
 without the prompt), `FAST_LANE_TIMEOUT_CMD` (empty disables the timeout wrapper), `FAST_LANE_TMP_DIR`,
 `FAST_LANE_DAEMON_ENV` (the env file exported into each droid child, default
-`~/.config/droid/daemon.env`; empty disables the injection).
+`~/.config/droid/daemon.env`; empty disables the injection), `FAST_LANE_RETRY_MIN_S`, `FAST_LANE_RETRY_MAX`,
+`FAST_LANE_RETRY_MAX_AGE_S`.
 `--once` runs a single poll, waits for the runs it started, and exits.
