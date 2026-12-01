@@ -1,11 +1,13 @@
+import {Database} from 'bun:sqlite'
 import {afterEach, beforeEach, describe, expect, type Mock, spyOn, test} from 'bun:test'
 
 import {relayEnvelope} from '@domain/envelope'
-import {PICKED_UP_REACTION} from '@domain/notices'
+import {PICKED_UP_REACTION, RELAY_ACCEPTED_REACTION} from '@domain/notices'
 import type {RouteDecision} from '@domain/route'
 import {DEFAULT_TIMING, deliver} from '@application/deliver'
-import {ackCall, listCall, noteAckCall, putCall} from '@infrastructure/inbox-queue'
+import {ackCall, listCall, memoryInboxRows, noteAckCall, putCall, sqlInboxRows} from '@infrastructure/inbox-queue'
 import {INBOX_TTL_SECONDS, inboxId, validInboxId} from '@infrastructure/inbox-store'
+import {webApiClient} from '@infrastructure/slack-client'
 
 import worker from '../src/index'
 import {fakeDelivery, message, NOW_MS} from './support/delivery'
@@ -98,7 +100,7 @@ describe('/inbox', () => {
   test('the allocation high-water mark survives acks and sweeps', () => {
     const queue = fakeInboxQueue()
     const first = putCall(queue.rows, 'C000TEST', TS, '{}', NOW_MS)
-    ackCall(queue.rows, first)
+    ackCall(queue.rows, first, false, NOW_MS)
     // The largest id is gone from the entries, yet a slower request's clock must not reuse it:
     // the runner's cursor is already at first.
     const second = putCall(queue.rows, 'C000TEST', TS, '{}', NOW_MS - 60_000)
@@ -184,8 +186,8 @@ describe('the delivery tap', () => {
       fake.deps.inbox = {
         put: () => Promise.reject(new Error('fake inbox failure')),
         list: () => Promise.resolve([]),
-        delete: () => Promise.resolve(undefined),
-        noteAck: () => Promise.resolve(),
+        ack: () => Promise.resolve(undefined),
+        noteAck: () => Promise.resolve(false),
       }
       expect(await deliver(fake.deps, message(), FORGE_TOP)).toBe('delivered')
       expect(fake.logs.filter((line) => line.outcome === 'kv_limit')).toHaveLength(1)
@@ -201,8 +203,8 @@ describe('the delivery tap', () => {
       fake.deps.inbox = {
         put: () => new Promise(() => {}),
         list: () => Promise.resolve([]),
-        delete: () => Promise.resolve(undefined),
-        noteAck: () => Promise.resolve(),
+        ack: () => Promise.resolve(undefined),
+        noteAck: () => Promise.resolve(false),
       }
       // A deliver that returns while the store never settles proves the relay never waited on it;
       // the short test budget stands in for the 2 s default.
@@ -271,6 +273,26 @@ describe('the pickup reaction', () => {
 
   test('the reaction is distinct from the eyes a relay-accepted reply gets', () => {
     expect(PICKED_UP_REACTION).toBe('white_check_mark')
+    expect(PICKED_UP_REACTION).not.toBe(RELAY_ACCEPTED_REACTION)
+  })
+
+  test('a pickup that lands before the instant ack is noted waits for it, then reacts exactly once', () => {
+    const queue = fakeInboxQueue()
+    const written = putCall(queue.rows, 'C000TEST', TOP_TS, JSON.stringify(envelope()), NOW_MS)
+    expect(ackCall(queue.rows, written, true, NOW_MS)).toBeUndefined()
+    // The late note sees the waiting pickup: its caller reacts, and nothing stays behind for a retried ack.
+    expect(noteAckCall(queue.rows, 'C000TEST', TOP_TS, ACK_TS, NOW_MS + 1_000)).toBe(true)
+    expect(ackCall(queue.rows, written, false, NOW_MS + 2_000)).toBeUndefined()
+    // A plain ack leaves no pickup waiting, so the next note is stored, not reacted on.
+    expect(noteAckCall(queue.rows, 'C000TEST', TOP_TS, ACK_TS, NOW_MS + 3_000)).toBe(false)
+  })
+
+  test('chat.postMessage without a well-formed ts resolves to undefined, so nothing is noted', async () => {
+    for (const answer of [{ok: true}, {ok: true, ts: 'x'}, {ok: true, ts: 42}]) {
+      network.restore()
+      network = stubFetch(() => Response.json(answer))
+      expect(await webApiClient('xoxb-fake', globalThis.fetch).postMessage('C000TEST', 'hi', TOP_TS)).toBeUndefined()
+    }
   })
 
   test('a plain ack (not a pickup) reacts nowhere and consumes the note', async () => {
@@ -278,7 +300,7 @@ describe('the pickup reaction', () => {
     expect((await ackAndDrain(queue, {id: written})).status).toBe(200)
     expect((await ackAndDrain(queue, {id: written, picked_up: false})).status).toBe(200)
     expect(reactions()).toEqual([])
-    expect(ackCall(queue.rows, written)).toBeUndefined()
+    expect(ackCall(queue.rows, written, false, NOW_MS)).toBeUndefined()
   })
 
   test('a hanging reactions.add never holds the ack response', async () => {
@@ -346,6 +368,39 @@ describe('the pickup reaction', () => {
     noteAckCall(queue.rows, 'C000TEST', TOP_TS, ACK_TS, NOW_MS - INBOX_TTL_SECONDS * 1000 - 1_000)
     // Any later put or list sweeps both.
     listCall(queue.rows, undefined, NOW_MS)
-    expect(ackCall(queue.rows, id(NOW_MS, TOP_TS))).toBeUndefined()
+    expect(ackCall(queue.rows, id(NOW_MS, TOP_TS), false, NOW_MS)).toBeUndefined()
+  })
+})
+
+describe('the SQLite rows', () => {
+  /** The Durable Object's SqlStorage over bun:sqlite: exec runs one statement and returns its rows. */
+  const sqlStorage = () => {
+    const db = new Database(':memory:')
+    return {
+      exec: (query: string, ...bindings: (string | number | null)[]) => {
+        const rows = db.query(query).all(...bindings)
+        return {toArray: () => rows}
+      },
+    } as unknown as SqlStorage
+  }
+
+  test('pickup notes behave like the in-memory rows: ack, waiting pickup, sweep', () => {
+    for (const rows of [sqlInboxRows(sqlStorage()), memoryInboxRows()]) {
+      const top = putCall(rows, 'C000TEST', TS, '{}', NOW_MS)
+      // The note is consumed by the first ack only.
+      expect(noteAckCall(rows, 'C000TEST', TS, '1764092401.000400', NOW_MS)).toBe(false)
+      expect(ackCall(rows, top, true, NOW_MS)).toBe('1764092401.000400')
+      expect(ackCall(rows, top, false, NOW_MS)).toBeUndefined()
+      // A pickup before the note waits for it.
+      const late = putCall(rows, 'C000TEST', '1764092400.000500', '{}', NOW_MS)
+      expect(ackCall(rows, late, true, NOW_MS)).toBeUndefined()
+      expect(noteAckCall(rows, 'C000TEST', '1764092400.000500', '1764092401.000600', NOW_MS)).toBe(true)
+      // Notes are swept with the entries.
+      noteAckCall(rows, 'C000TEST', '1764092400.000700', '1764092401.000800', NOW_MS)
+      expect(listCall(rows, undefined, NOW_MS + INBOX_TTL_SECONDS * 1000 + 1_000)).toEqual([])
+      expect(ackCall(rows, id(NOW_MS, '1764092400.000700'), true, NOW_MS)).toBeUndefined()
+      // The high-water mark still bounds allocation after the sweep.
+      expect(putCall(rows, 'C000TEST', TS, '{}', NOW_MS - 5_000) > late).toBe(true)
+    }
   })
 })

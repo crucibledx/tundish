@@ -14,15 +14,21 @@ export type InboxRows = {
   upsert(id: string, envelope: string, createdMs: number): void
   after(since: string | undefined, limit: number): {id: string; envelope: string}[]
   remove(id: string): void
-  /** Drops entries and noted instant acks older than createdMs. */
+  /** Drops entries and pickup notes older than createdMs. */
   removeBefore(createdMs: number): void
   /** The largest id stored; the high-water mark putCall allocates from. */
   maxId(): string | undefined
-  /** The ts of the bridge's instant ack for a message, keyed `<channel>:<ts>`. */
-  noteAck(key: string, ackTs: string, createdMs: number): void
-  /** Removes and returns a noted instant-ack ts. */
-  takeAck(key: string): string | undefined
+  /** One pickup note per message, keyed `<channel>:<ts>`. */
+  setPickup(key: string, pickup: Pickup, createdMs: number): void
+  /** Removes and returns a message's pickup note. */
+  takePickup(key: string): Pickup | undefined
 }
+
+/**
+ * Whichever half of a pickup lands first: the ts of the bridge's instant ack for a message, or the runner's
+ * picked-up ack still waiting for that instant ack.
+ */
+export type Pickup = {kind: 'ack'; ackTs: string} | {kind: 'picked_up'}
 
 /**
  * Allocates the entry id inside the object. Callers race their writes in from concurrent requests, so
@@ -47,25 +53,34 @@ export function listCall(rows: InboxRows, since: string | undefined, nowMs: numb
 }
 
 /** Remembers where the instant ack of a top-level message landed, for the pickup reaction (see ackCall). */
-export function noteAckCall(rows: InboxRows, channel: string, ts: string, ackTs: string, nowMs: number): void {
+export function noteAckCall(rows: InboxRows, channel: string, ts: string, ackTs: string, nowMs: number): boolean {
   rows.removeBefore(nowMs - INBOX_TTL_SECONDS * 1000)
-  rows.noteAck(`${channel}:${ts}`, ackTs, nowMs)
+  const key = `${channel}:${ts}`
+  // The runner's pickup can land before this note (the inbox write races the instant ack); then the pickup waits
+  // here, and the caller reacts now instead of the ack handler.
+  if (rows.takePickup(key)?.kind === 'picked_up') return true
+  rows.setPickup(key, {kind: 'ack', ackTs}, nowMs)
+  return false
 }
 
 /**
- * Deletes the entry and hands back the instant-ack ts noted for its message, if any. The ts is consumed with the
- * entry, so a retried ack never reacts twice.
+ * Deletes the entry and hands back the instant-ack ts noted for its message, if any. The note is consumed with the
+ * entry, so a retried ack never reacts twice. A pickup that arrives before the note waits for it (see noteAckCall).
  */
-export function ackCall(rows: InboxRows, id: string): string | undefined {
+export function ackCall(rows: InboxRows, id: string, pickedUp: boolean, nowMs: number): string | undefined {
   rows.remove(id)
   const {channel, ts} = inboxMessage(id)
-  return rows.takeAck(`${channel}:${ts}`)
+  const key = `${channel}:${ts}`
+  const noted = rows.takePickup(key)
+  if (noted?.kind === 'ack') return noted.ackTs
+  if (pickedUp) rows.setPickup(key, {kind: 'picked_up'}, nowMs)
+  return undefined
 }
 
 /** An in-memory store, for the class's tests and the test double of the binding. */
 export function memoryInboxRows(): InboxRows {
   const entries = new Map<string, {envelope: string; createdMs: number}>()
-  const acks = new Map<string, {ackTs: string; createdMs: number}>()
+  const pickups = new Map<string, {pickup: Pickup; createdMs: number}>()
   let high: string | undefined
   return {
     upsert: (id, envelope, createdMs) => {
@@ -83,29 +98,29 @@ export function memoryInboxRows(): InboxRows {
     },
     removeBefore: (createdMs) => {
       for (const [id, entry] of [...entries]) if (entry.createdMs < createdMs) entries.delete(id)
-      for (const [key, ack] of [...acks]) if (ack.createdMs < createdMs) acks.delete(key)
+      for (const [key, row] of [...pickups]) if (row.createdMs < createdMs) pickups.delete(key)
     },
     // The high-water mark outlives the entries: an acked or swept id must still bound allocation.
     maxId: () => high,
-    noteAck: (key, ackTs, createdMs) => {
-      acks.set(key, {ackTs, createdMs})
+    setPickup: (key, pickup, createdMs) => {
+      pickups.set(key, {pickup, createdMs})
     },
-    takeAck: (key) => {
-      const ackTs = acks.get(key)?.ackTs
-      acks.delete(key)
-      return ackTs
+    takePickup: (key) => {
+      const pickup = pickups.get(key)?.pickup
+      pickups.delete(key)
+      return pickup
     },
   }
 }
 
-function sqlInboxRows(sql: SqlStorage): InboxRows {
+/** The Durable Object's SQLite storage as rows; exported so tests can run it against a real SQLite. */
+export function sqlInboxRows(sql: SqlStorage): InboxRows {
   sql.exec(
     'CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, envelope TEXT NOT NULL, created_ms INTEGER NOT NULL)',
   )
   sql.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-  sql.exec(
-    'CREATE TABLE IF NOT EXISTS instant_acks (key TEXT PRIMARY KEY, ack_ts TEXT NOT NULL, created_ms INTEGER NOT NULL)',
-  )
+  // ack_ts is NULL for a pickup still waiting for its instant ack.
+  sql.exec('CREATE TABLE IF NOT EXISTS pickups (key TEXT PRIMARY KEY, ack_ts TEXT, created_ms INTEGER NOT NULL)')
   return {
     upsert: (id, envelope, createdMs) => {
       sql.exec(
@@ -137,27 +152,25 @@ function sqlInboxRows(sql: SqlStorage): InboxRows {
     },
     removeBefore: (createdMs) => {
       sql.exec('DELETE FROM entries WHERE created_ms < ?', createdMs)
-      sql.exec('DELETE FROM instant_acks WHERE created_ms < ?', createdMs)
+      sql.exec('DELETE FROM pickups WHERE created_ms < ?', createdMs)
     },
     maxId: () => sql.exec<{value: string}>("SELECT value FROM meta WHERE key = 'max_id'").toArray()[0]?.value,
-    noteAck: (key, ackTs, createdMs) => {
+    setPickup: (key, pickup, createdMs) => {
       sql.exec(
-        'INSERT INTO instant_acks (key, ack_ts, created_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET ack_ts = excluded.ack_ts, created_ms = excluded.created_ms',
+        'INSERT INTO pickups (key, ack_ts, created_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET ack_ts = excluded.ack_ts, created_ms = excluded.created_ms',
         key,
-        ackTs,
+        pickup.kind === 'ack' ? pickup.ackTs : null,
         createdMs,
       )
     },
-    takeAck: (key) => {
-      const ackTs = sql
-        .exec<{ack_ts: string}>('SELECT ack_ts FROM instant_acks WHERE key = ?', key)
-        .toArray()[0]?.ack_ts
-      sql.exec('DELETE FROM instant_acks WHERE key = ?', key)
-      return ackTs
+    takePickup: (key) => {
+      const row = sql.exec<{ack_ts: string | null}>('SELECT ack_ts FROM pickups WHERE key = ?', key).toArray()[0]
+      sql.exec('DELETE FROM pickups WHERE key = ?', key)
+      if (row === undefined) return undefined
+      return row.ack_ts === null ? {kind: 'picked_up'} : {kind: 'ack', ackTs: row.ack_ts}
     },
   }
 }
-
 /**
  * The fast-lane inbox, one instance for the whole bridge. Durable Objects must be classes, an
  * exception to the functions-only style. Tests inject in-memory rows; production uses SQLite.
@@ -180,11 +193,11 @@ export class InboxQueue extends DurableObject<Env> {
     return listCall(this.rows, since, this.clock())
   }
 
-  noteAck(channel: string, ts: string, ackTs: string): void {
-    noteAckCall(this.rows, channel, ts, ackTs, this.clock())
+  noteAck(channel: string, ts: string, ackTs: string): boolean {
+    return noteAckCall(this.rows, channel, ts, ackTs, this.clock())
   }
 
-  ack(id: string): string | undefined {
-    return ackCall(this.rows, id)
+  ack(id: string, pickedUp: boolean): string | undefined {
+    return ackCall(this.rows, id, pickedUp, this.clock())
   }
 }

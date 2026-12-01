@@ -1,6 +1,6 @@
 import type {BridgeConfig} from '@domain/config'
 import {type Envelope, relayEnvelope} from '@domain/envelope'
-import {NOTICES} from '@domain/notices'
+import {NOTICES, RELAY_ACCEPTED_REACTION} from '@domain/notices'
 import type {RouteDecision} from '@domain/route'
 import type {HumanMessage} from '@domain/slack-event'
 import type {Workstream} from '@domain/workstreams'
@@ -82,7 +82,7 @@ export async function ack(
 ): Promise<void> {
   const fields: LogFields = {channel: envelope.channel, ts: envelope.ts, ws: envelope.ws, via}
   if (envelope.kind !== 'top') {
-    await notice(deps, fields, () => deps.slack.addReaction(envelope.channel, envelope.ts, 'eyes'))
+    await notice(deps, fields, () => deps.slack.addReaction(envelope.channel, envelope.ts, RELAY_ACCEPTED_REACTION))
   }
   if (unconnected !== undefined) {
     await notice(deps, fields, () =>

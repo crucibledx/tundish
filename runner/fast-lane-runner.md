@@ -5,8 +5,8 @@ envelope to a KV inbox. This runner polls that inbox from the Crucible Mac mini 
 local `droid exec`, which answers a status question in the Slack thread within about a minute and forwards the
 message to the workstream's relay. The runner acks each entry it starts a run for with `picked_up: true`, and
 Tundish then adds a `white_check_mark` reaction to its instant ack ("Got it, routed to …"), so the thread shows the
-pickup without a second text reply. Messages from anyone else, and redeliveries, are acked without `picked_up` and
-left to the workstream pollers.
+pickup without a second text reply; a redelivery of a run it started is acked the same way, and Tundish reacts at
+most once. Messages from anyone else are acked without `picked_up` and left to the workstream pollers.
 
 ## What it needs
 

@@ -9,7 +9,10 @@ import type {SlackClient} from '@infrastructure/slack-client'
 
 const ackBody = z.object({id: z.string().refine(validInboxId), picked_up: z.boolean().optional()})
 
-/** A thread reply has no instant ack, and a top-level one may have failed or not been noted yet. */
+/**
+ * A thread reply has no instant ack, a top-level one may have failed, or it is not noted yet (it then reacts itself
+ * when it is). Not a Slack event filter reason (IGNORE_REASONS), so it lives with the one handler that logs it.
+ */
 const NO_INSTANT_ACK = 'ignored:no_instant_ack'
 
 export type AckResponse =
@@ -32,7 +35,7 @@ export type AckDeps = {
  * `POST /inbox/ack {id, picked_up?}`: the runner is done with the entry, so it leaves the inbox. Idempotent — acking
  * an unknown or expired id is a 200, so a retry after a crash never errors. With `picked_up: true` (the runner started
  * a run for it) the message's instant ack gets the pickup reaction, after the response: a missing instant ack is
- * logged and skipped, a failed reaction is logged, and neither affects the ack.
+ * logged and skipped (a late one reacts when it is noted), a failed reaction is logged, and neither affects the ack.
  */
 export async function ackInbox(
   bodyText: string | undefined,
@@ -51,13 +54,14 @@ export async function ackInbox(
   }
   const body = ackBody.safeParse(raw)
   if (!body.success) return {status: 400, body: {ok: false, error: 'invalid_body'}}
+  const pickedUp = body.data.picked_up === true
   let ackTs: string | undefined
   try {
-    ackTs = await inbox.delete(body.data.id)
+    ackTs = await inbox.ack(body.data.id, pickedUp)
   } catch {
     return {status: 500, body: {ok: false, error: 'delete_failed'}}
   }
-  if (body.data.picked_up === true) markPickedUp(body.data.id, ackTs, slack(config.config), waitUntil, log)
+  if (pickedUp) markPickedUp(body.data.id, ackTs, slack(config.config), waitUntil, log)
   return {status: 200, body: {ok: true}}
 }
 

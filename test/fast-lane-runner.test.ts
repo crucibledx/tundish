@@ -242,8 +242,9 @@ describe('fast-lane runner', () => {
     const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
     expect(counter.runs).toBe(1)
     const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
-    // The redelivery's ack only clears the entry: the pickup was already marked once.
-    expect(acks.map((body) => body.picked_up)).toEqual([true, undefined])
+    // A redelivery of a run this runner started still says picked_up: if the first ack never reached Tundish, this
+    // one marks the pickup; if it did, Tundish already consumed the note and does not react twice.
+    expect(acks.map((body) => body.picked_up)).toEqual([true, true])
   })
 
   test('a droid that cannot be spawned loses nothing: no ack, no cursor, no leftover file', async () => {
@@ -282,6 +283,9 @@ describe('fast-lane runner', () => {
     await runOnce(env) // the redelivery: the marker says the envelope was handled
     expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
     expect(readFileSync(join(state, 'cursor'), 'utf8').trim()).toBe(first.id)
+    // The failed ack never reached Tundish, so the redelivery's ack must still mark the pickup.
+    const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
+    expect(acks.map((body) => body.picked_up)).toEqual([true, true])
   })
 
   const malformed: [string, unknown][] = [

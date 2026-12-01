@@ -21,14 +21,13 @@ export function fakeInboxQueue(
         if (fail.list) return Promise.reject(new Error('fake inbox failure'))
         return Promise.resolve(listCall(rows, since, clock()))
       },
-      ack: (id: string): Promise<string | undefined> => {
+      ack: (id: string, pickedUp: boolean): Promise<string | undefined> => {
         if (fail.ack) return Promise.reject(new Error('fake inbox failure'))
-        return Promise.resolve(ackCall(rows, id))
+        return Promise.resolve(ackCall(rows, id, pickedUp, clock()))
       },
-      noteAck: (channel: string, ts: string, ackTs: string): Promise<void> => {
+      noteAck: (channel: string, ts: string, ackTs: string): Promise<boolean> => {
         if (fail.noteAck) return Promise.reject(new Error('fake inbox failure'))
-        noteAckCall(rows, channel, ts, ackTs, clock())
-        return Promise.resolve()
+        return Promise.resolve(noteAckCall(rows, channel, ts, ackTs, clock()))
       },
     }),
   }

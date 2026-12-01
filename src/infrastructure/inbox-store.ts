@@ -12,10 +12,16 @@ export type InboxStore = {
   put(channel: string, ts: string, envelope: Envelope): Promise<void>
   /** Ids after `since`, in order (the 13-digit epoch prefix keeps lexicographic order chronological). */
   list(since: string | undefined): Promise<InboxEntry[]>
-  /** Removes the entry; resolves to the instant-ack ts noted for its message, if one was. */
-  delete(id: string): Promise<string | undefined>
-  /** Notes the ts of the bridge's instant ack for a top-level message, so its pickup can be marked. */
-  noteAck(channel: string, ts: string, ackTs: string): Promise<void>
+  /**
+   * Removes the entry; resolves to the instant-ack ts noted for its message, if one was. A picked-up ack with no
+   * note yet is remembered, so the instant ack reacts when it is noted (see noteAck).
+   */
+  ack(id: string, pickedUp: boolean): Promise<string | undefined>
+  /**
+   * Notes the ts of the bridge's instant ack for a top-level message, so its pickup can be marked. Resolves to true
+   * when the runner's pickup already arrived: the caller then adds the reaction itself.
+   */
+  noteAck(channel: string, ts: string, ackTs: string): Promise<boolean>
 }
 
 /** `<ms>:<channel>:<ts>`: unique per message, and it sorts by arrival time until the year 2286. */
@@ -44,15 +50,15 @@ export function doInboxStore(namespace: DurableObjectNamespace): InboxStore {
     namespace.get(namespace.idFromName('inbox')) as unknown as {
       put(channel: string, ts: string, envelope: string): Promise<string>
       list(since: string | undefined): Promise<InboxEntry[]>
-      ack(id: string): Promise<string | undefined>
-      noteAck(channel: string, ts: string, ackTs: string): Promise<void>
+      ack(id: string, pickedUp: boolean): Promise<string | undefined>
+      noteAck(channel: string, ts: string, ackTs: string): Promise<boolean>
     }
   return {
     put: async (channel, ts, envelope) => {
       await stub().put(channel, ts, JSON.stringify(envelope))
     },
     list: (since) => stub().list(since),
-    delete: (id) => stub().ack(id),
+    ack: (id, pickedUp) => stub().ack(id, pickedUp),
     noteAck: (channel, ts, ackTs) => stub().noteAck(channel, ts, ackTs),
   }
 }

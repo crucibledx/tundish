@@ -335,10 +335,10 @@ own cadence, which can leave Nazar waiting minutes for a reply. The fast lane cl
 without changing what the pollers do.
 
 - The inbox is a second SQLite-backed Durable Object, `InboxQueue` (one instance, `idFromName('inbox')`), with
-  `put`, `list(after)` and `ack` RPC methods. Serialized single-instance execution gives consistent reads and
+  `put`, `list(after)`, `noteAck` and `ack` RPC methods. Serialized single-instance execution gives consistent reads and
   atomic writes with no list quota and no shared-key write rate limit, none of which a KV inbox can offer a
   15-second poller on the free plan. Entries are keyed `<13-digit ms>:<channel>:<ts>` → envelope JSON and swept
-  once they are an hour old, on every `put` and `list` (Durable Object storage has no TTL). `put` allocates the
+  once they are an hour old, with the pickup notes, on every `put`, `noteAck` and `list` (Durable Object storage has no TTL). `put` allocates the
   id inside the object from a high-water mark, so the id order is the insertion order even when deliveries
   interleave; a caller never chooses an id, and the runner's cursor can never hide a late-arriving write.
 - `deliver()` taps every routed envelope into the inbox. The write starts with the delivery, is awaited with a
@@ -351,8 +351,10 @@ without changing what the pollers do.
   response, the Worker adds a `white_check_mark` reaction to the message's instant ack (tundish#33), so the thread
   shows the pickup without a second text reply. The instant ack's ts is noted in `InboxQueue` when it is posted (a
   failed note is logged as `kv_limit`), swept with the entries, and consumed by the first ack, so a retried ack never
-  reacts twice. No noted ts (a thread reply, or a failed instant ack) logs `ignored:no_instant_ack` and skips the
-  reaction, never falling back to text; a failed `reactions.add` is logged as `failed` and never fails the ack.
+  reacts twice. A picked-up ack that finds no note logs `ignored:no_instant_ack` and waits in its place: an instant
+  ack noted later reacts itself (the inbox write races the instant ack), while a thread reply or a failed instant ack
+  never reacts. There is never a text fallback; a failed `reactions.add` is logged as `failed` and never fails the
+  ack.
 - `runner/fast-lane-runner.py` (stdlib Python, `runner/fast-lane-runner.md` for setup) polls every 15 s under a
   LaunchAgent, runs only Nazar's envelopes through a local `droid exec` (two at a time, 300 s bound with a 10 s
   kill grace), acks each entry once its run is live (`picked_up: true`), and keeps cursor, kill switch and run log in
@@ -454,8 +456,8 @@ and the Worker filters.
 | Cron triggers per account | 5 | 1 |
 | KV reads | 100,000 | ~600 (dedupe and thread lookups, ledger pagination) |
 | KV writes | 1,000 | ~350 (1 record per message, 1 more per top-level, 1 per claim, rare pending and alerts) |
-| Durable Object requests | 100,000 | ~12,500 (~5,760 fast-lane polls, ~5,760 acks, ~700 inbox puts, ~250 reservations) |
-| Durable Object rows written | 100,000 | ~1,200 (~700 inbox entries and their deletes, ~500 reservations) |
+| Durable Object requests | 100,000 | ~12,550 (~5,760 fast-lane polls, ~5,760 acks, ~700 inbox puts, ~50 instant-ack notes, ~250 reservations) |
+| Durable Object rows written | 100,000 | ~1,300 (~700 inbox entries and their deletes, ~100 pickup notes and their deletes, ~500 reservations) |
 | KV lists | 1,000 | ~300 (144 cron runs, ~150 ledger polls) |
 | KV storage | 1 GB | under 5 MB (records under 1 KB, 35-day TTL) |
 
