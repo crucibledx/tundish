@@ -1,11 +1,11 @@
-import {ackCall, listCall, memoryInboxRows, putCall} from '@infrastructure/inbox-queue'
+import {ackCall, listCall, memoryInboxRows, noteAckCall, putCall} from '@infrastructure/inbox-queue'
 import type {InboxEntry} from '@infrastructure/inbox-store'
 
 import {NOW_MS} from './delivery'
 
 /** An INBOX_QUEUE binding over one in-memory store; `fail` throws, `hang` never resolves. */
 export function fakeInboxQueue(
-  fail: {put?: boolean; list?: boolean; ack?: boolean; hang?: boolean} = {},
+  fail: {put?: boolean; list?: boolean; ack?: boolean; noteAck?: boolean; hang?: boolean} = {},
   clock: () => number = () => NOW_MS,
 ) {
   const rows = memoryInboxRows()
@@ -21,9 +21,13 @@ export function fakeInboxQueue(
         if (fail.list) return Promise.reject(new Error('fake inbox failure'))
         return Promise.resolve(listCall(rows, since, clock()))
       },
-      ack: (id: string): Promise<void> => {
+      ack: (id: string): Promise<string | undefined> => {
         if (fail.ack) return Promise.reject(new Error('fake inbox failure'))
-        ackCall(rows, id)
+        return Promise.resolve(ackCall(rows, id))
+      },
+      noteAck: (channel: string, ts: string, ackTs: string): Promise<void> => {
+        if (fail.noteAck) return Promise.reject(new Error('fake inbox failure'))
+        noteAckCall(rows, channel, ts, ackTs, clock())
         return Promise.resolve()
       },
     }),

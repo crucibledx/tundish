@@ -153,7 +153,8 @@ async function recordMessage(
 /**
  * The instant ack (D1): a routed top-level message is answered at once, so the requester sees where it went
  * without waiting on the relay. Posted once — a retried event is a duplicate and returns before this — and a
- * failure is logged like any failing Slack call, never blocking delivery (AC-32).
+ * failure is logged like any failing Slack call, never blocking delivery (AC-32). Its ts is noted in the inbox,
+ * so the fast-lane pickup can react on it; losing that note costs only the reaction.
  */
 async function instantAck(
   delivery: DeliveryDeps,
@@ -162,9 +163,17 @@ async function instantAck(
   fields: LogFields,
   log: SlackEventDeps['log'],
 ): Promise<void> {
+  let ackTs: string | undefined
   try {
-    await delivery.slack.postMessage(message.channel, NOTICES.instantAck(decision.ws), message.ts)
+    ackTs = await delivery.slack.postMessage(message.channel, NOTICES.instantAck(decision.ws), message.ts)
   } catch {
     log({...fields, outcome: OUTCOMES.FAILED, ws: decision.ws, via: decision.via})
+    return
+  }
+  if (ackTs === undefined) return
+  try {
+    await delivery.inbox.noteAck(message.channel, message.ts, ackTs)
+  } catch {
+    log({...fields, outcome: OUTCOMES.KV_LIMIT, ws: decision.ws, via: decision.via})
   }
 }

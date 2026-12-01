@@ -12,11 +12,15 @@ export function stubFetch(handler: (call: FetchCall) => Response | Promise<Respo
   return {calls, restore: () => (globalThis.fetch = original)}
 }
 
-/** Everything answers 200; users.info answers with a display and a real name. */
+/** The ts Slack gives every message the fake chat.postMessage posts. */
+export const POSTED_TS = '1764092401.000900'
+
+/** Everything answers 200; users.info answers with a display and a real name, chat.postMessage with a ts. */
 export function okFetch(call: FetchCall): Response {
   if (call.url.includes('slack.com/api/users.info')) {
     return Response.json({ok: true, user: {profile: {display_name: 'Fake Display', real_name: 'Fake Real'}}})
   }
+  if (call.url.includes('slack.com/api/chat.postMessage')) return Response.json({ok: true, ts: POSTED_TS})
   if (call.url.includes('slack.com/api/')) return Response.json({ok: true})
   return new Response('{}', {status: 200})
 }

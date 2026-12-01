@@ -3,7 +3,7 @@ import {DurableObject} from 'cloudflare:workers'
 import type {Envelope} from '@domain/envelope'
 
 import type {Env} from './env'
-import {INBOX_PAGE_SIZE, INBOX_TTL_SECONDS, type InboxEntry, inboxId} from './inbox-store'
+import {INBOX_PAGE_SIZE, INBOX_TTL_SECONDS, type InboxEntry, inboxId, inboxMessage} from './inbox-store'
 
 /**
  * The rows behind the inbox; the Durable Object adapts its SQLite storage to this, tests use the
@@ -14,9 +14,14 @@ export type InboxRows = {
   upsert(id: string, envelope: string, createdMs: number): void
   after(since: string | undefined, limit: number): {id: string; envelope: string}[]
   remove(id: string): void
+  /** Drops entries and noted instant acks older than createdMs. */
   removeBefore(createdMs: number): void
   /** The largest id stored; the high-water mark putCall allocates from. */
   maxId(): string | undefined
+  /** The ts of the bridge's instant ack for a message, keyed `<channel>:<ts>`. */
+  noteAck(key: string, ackTs: string, createdMs: number): void
+  /** Removes and returns a noted instant-ack ts. */
+  takeAck(key: string): string | undefined
 }
 
 /**
@@ -41,13 +46,26 @@ export function listCall(rows: InboxRows, since: string | undefined, nowMs: numb
   return rows.after(since, INBOX_PAGE_SIZE).map((row) => ({id: row.id, envelope: JSON.parse(row.envelope) as Envelope}))
 }
 
-export function ackCall(rows: InboxRows, id: string): void {
+/** Remembers where the instant ack of a top-level message landed, for the pickup reaction (see ackCall). */
+export function noteAckCall(rows: InboxRows, channel: string, ts: string, ackTs: string, nowMs: number): void {
+  rows.removeBefore(nowMs - INBOX_TTL_SECONDS * 1000)
+  rows.noteAck(`${channel}:${ts}`, ackTs, nowMs)
+}
+
+/**
+ * Deletes the entry and hands back the instant-ack ts noted for its message, if any. The ts is consumed with the
+ * entry, so a retried ack never reacts twice.
+ */
+export function ackCall(rows: InboxRows, id: string): string | undefined {
   rows.remove(id)
+  const {channel, ts} = inboxMessage(id)
+  return rows.takeAck(`${channel}:${ts}`)
 }
 
 /** An in-memory store, for the class's tests and the test double of the binding. */
 export function memoryInboxRows(): InboxRows {
   const entries = new Map<string, {envelope: string; createdMs: number}>()
+  const acks = new Map<string, {ackTs: string; createdMs: number}>()
   let high: string | undefined
   return {
     upsert: (id, envelope, createdMs) => {
@@ -65,9 +83,18 @@ export function memoryInboxRows(): InboxRows {
     },
     removeBefore: (createdMs) => {
       for (const [id, entry] of [...entries]) if (entry.createdMs < createdMs) entries.delete(id)
+      for (const [key, ack] of [...acks]) if (ack.createdMs < createdMs) acks.delete(key)
     },
     // The high-water mark outlives the entries: an acked or swept id must still bound allocation.
     maxId: () => high,
+    noteAck: (key, ackTs, createdMs) => {
+      acks.set(key, {ackTs, createdMs})
+    },
+    takeAck: (key) => {
+      const ackTs = acks.get(key)?.ackTs
+      acks.delete(key)
+      return ackTs
+    },
   }
 }
 
@@ -76,6 +103,9 @@ function sqlInboxRows(sql: SqlStorage): InboxRows {
     'CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, envelope TEXT NOT NULL, created_ms INTEGER NOT NULL)',
   )
   sql.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+  sql.exec(
+    'CREATE TABLE IF NOT EXISTS instant_acks (key TEXT PRIMARY KEY, ack_ts TEXT NOT NULL, created_ms INTEGER NOT NULL)',
+  )
   return {
     upsert: (id, envelope, createdMs) => {
       sql.exec(
@@ -107,8 +137,24 @@ function sqlInboxRows(sql: SqlStorage): InboxRows {
     },
     removeBefore: (createdMs) => {
       sql.exec('DELETE FROM entries WHERE created_ms < ?', createdMs)
+      sql.exec('DELETE FROM instant_acks WHERE created_ms < ?', createdMs)
     },
     maxId: () => sql.exec<{value: string}>("SELECT value FROM meta WHERE key = 'max_id'").toArray()[0]?.value,
+    noteAck: (key, ackTs, createdMs) => {
+      sql.exec(
+        'INSERT INTO instant_acks (key, ack_ts, created_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET ack_ts = excluded.ack_ts, created_ms = excluded.created_ms',
+        key,
+        ackTs,
+        createdMs,
+      )
+    },
+    takeAck: (key) => {
+      const ackTs = sql
+        .exec<{ack_ts: string}>('SELECT ack_ts FROM instant_acks WHERE key = ?', key)
+        .toArray()[0]?.ack_ts
+      sql.exec('DELETE FROM instant_acks WHERE key = ?', key)
+      return ackTs
+    },
   }
 }
 
@@ -134,7 +180,11 @@ export class InboxQueue extends DurableObject<Env> {
     return listCall(this.rows, since, this.clock())
   }
 
-  ack(id: string): void {
-    ackCall(this.rows, id)
+  noteAck(channel: string, ts: string, ackTs: string): void {
+    noteAckCall(this.rows, channel, ts, ackTs, this.clock())
+  }
+
+  ack(id: string): string | undefined {
+    return ackCall(this.rows, id)
   }
 }

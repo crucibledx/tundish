@@ -16,7 +16,8 @@ Layout: `src/domain/` (schemas and pure logic, no I/O), `src/application/` (hand
 config loading, KV, Slack and relay clients, the `RelayGate` Durable Object, logging), `src/index.ts` (Worker
 entry). Tests are in `test/`; `wrangler.jsonc` declares the bindings. Setup steps are in [`README.md`](README.md).
 `runner/` holds the fast-lane runner, a local LaunchDaemon that polls the Worker's fast-lane inbox (`GET /inbox`,
-`POST /inbox/ack`, spec "Fast-lane inbox") and answers Nazar's messages in the thread within about a minute.
+`POST /inbox/ack`, spec "Fast-lane inbox") and hands Nazar's messages to a local droid within seconds; the Worker marks
+the pickup with a reaction on its instant ack, and the droid answers status questions in the thread.
 
 ## Where to find information
 

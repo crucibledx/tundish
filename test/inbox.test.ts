@@ -1,14 +1,16 @@
-import {describe, expect, test} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, type Mock, spyOn, test} from 'bun:test'
 
 import {relayEnvelope} from '@domain/envelope'
+import {PICKED_UP_REACTION} from '@domain/notices'
 import type {RouteDecision} from '@domain/route'
 import {DEFAULT_TIMING, deliver} from '@application/deliver'
-import {ackCall, listCall, putCall} from '@infrastructure/inbox-queue'
+import {ackCall, listCall, noteAckCall, putCall} from '@infrastructure/inbox-queue'
 import {INBOX_TTL_SECONDS, inboxId, validInboxId} from '@infrastructure/inbox-store'
 
 import worker from '../src/index'
 import {fakeDelivery, message, NOW_MS} from './support/delivery'
-import {FAKE_SECRETS, fakeCtx, fakeEnv} from './support/env'
+import {FAKE_SECRETS, fakeCtx, fakeEnv, trackingCtx} from './support/env'
+import {okFetch, slackCalls, stubFetch} from './support/fetch'
 import {fakeInboxQueue} from './support/inbox'
 
 const TOKEN = FAKE_SECRETS.BRIDGE_TOKEN
@@ -182,7 +184,8 @@ describe('the delivery tap', () => {
       fake.deps.inbox = {
         put: () => Promise.reject(new Error('fake inbox failure')),
         list: () => Promise.resolve([]),
-        delete: () => Promise.resolve(),
+        delete: () => Promise.resolve(undefined),
+        noteAck: () => Promise.resolve(),
       }
       expect(await deliver(fake.deps, message(), FORGE_TOP)).toBe('delivered')
       expect(fake.logs.filter((line) => line.outcome === 'kv_limit')).toHaveLength(1)
@@ -198,7 +201,8 @@ describe('the delivery tap', () => {
       fake.deps.inbox = {
         put: () => new Promise(() => {}),
         list: () => Promise.resolve([]),
-        delete: () => Promise.resolve(),
+        delete: () => Promise.resolve(undefined),
+        noteAck: () => Promise.resolve(),
       }
       // A deliver that returns while the store never settles proves the relay never waited on it;
       // the short test budget stands in for the 2 s default.
@@ -209,5 +213,139 @@ describe('the delivery tap', () => {
     } finally {
       fake.restore()
     }
+  })
+})
+
+describe('the pickup reaction', () => {
+  const TOP_TS = '1764092400.000300'
+  const ACK_TS = '1764092401.000400'
+
+  let logSpy: Mock<typeof console.log>
+  let network: ReturnType<typeof stubFetch>
+  beforeEach(() => {
+    logSpy = spyOn(console, 'log').mockImplementation(() => {})
+    network = stubFetch(okFetch)
+  })
+  afterEach(() => {
+    network.restore()
+    logSpy.mockRestore()
+  })
+  const logged = () => logSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+  const reactions = () => slackCalls(network.calls).filter((call) => call.method === 'reactions.add')
+
+  /** A queued top-level entry whose instant ack was noted, as handle-slack-event leaves it. */
+  const queued = (noted = true) => {
+    const queue = fakeInboxQueue()
+    const written = putCall(queue.rows, 'C000TEST', TOP_TS, JSON.stringify(envelope()), NOW_MS)
+    if (noted) noteAckCall(queue.rows, 'C000TEST', TOP_TS, ACK_TS, NOW_MS)
+    return {queue, written}
+  }
+
+  const ackAndDrain = async (queue: ReturnType<typeof fakeInboxQueue>, body: unknown) => {
+    const track = trackingCtx()
+    const response = await worker.fetch(
+      new Request('https://bridge.test/inbox/ack', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}`},
+        body: JSON.stringify(body),
+      }),
+      fakeEnv({}, {INBOX_QUEUE: queue.namespace}),
+      track.ctx,
+    )
+    await track.drain()
+    return response
+  }
+
+  test('a picked-up ack reacts on the noted instant ack, never on the message, and posts no text', async () => {
+    const {queue, written} = queued()
+    expect((await ackAndDrain(queue, {id: written, picked_up: true})).status).toBe(200)
+    expect(reactions()).toEqual([
+      {
+        method: 'reactions.add',
+        url: 'https://slack.com/api/reactions.add',
+        body: {channel: 'C000TEST', timestamp: ACK_TS, name: PICKED_UP_REACTION},
+      },
+    ])
+    expect(slackCalls(network.calls).filter((call) => call.method === 'chat.postMessage')).toEqual([])
+  })
+
+  test('the reaction is distinct from the eyes a relay-accepted reply gets', () => {
+    expect(PICKED_UP_REACTION).toBe('white_check_mark')
+  })
+
+  test('a plain ack (not a pickup) reacts nowhere and consumes the note', async () => {
+    const {queue, written} = queued()
+    expect((await ackAndDrain(queue, {id: written})).status).toBe(200)
+    expect((await ackAndDrain(queue, {id: written, picked_up: false})).status).toBe(200)
+    expect(reactions()).toEqual([])
+    expect(ackCall(queue.rows, written)).toBeUndefined()
+  })
+
+  test('a hanging reactions.add never holds the ack response', async () => {
+    network.restore()
+    network = stubFetch((call) =>
+      call.url.includes('slack.com/api/reactions.add') ? new Promise<Response>(() => {}) : okFetch(call),
+    )
+    const {queue, written} = queued()
+    const response = await worker.fetch(
+      new Request('https://bridge.test/inbox/ack', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}`},
+        body: JSON.stringify({id: written, picked_up: true}),
+      }),
+      fakeEnv({}, {INBOX_QUEUE: queue.namespace}),
+      fakeCtx,
+    )
+    expect(response.status).toBe(200)
+    expect(reactions()).toHaveLength(1)
+  })
+
+  test('a retried picked-up ack reacts once', async () => {
+    const {queue, written} = queued()
+    await ackAndDrain(queue, {id: written, picked_up: true})
+    await ackAndDrain(queue, {id: written, picked_up: true})
+    expect(reactions()).toHaveLength(1)
+  })
+
+  test('no noted instant ack: skipped and logged, never a text fallback, still a 200', async () => {
+    const {queue, written} = queued(false)
+    expect((await ackAndDrain(queue, {id: written, picked_up: true})).status).toBe(200)
+    expect(slackCalls(network.calls)).toEqual([])
+    expect(logged()).toContainEqual({channel: 'C000TEST', ts: TOP_TS, outcome: 'ignored:no_instant_ack'})
+  })
+
+  test('a failed reactions.add is logged as failed and never fails the ack', async () => {
+    network.restore()
+    network = stubFetch((call) =>
+      call.url.includes('slack.com/api/reactions.add')
+        ? Response.json({ok: false, error: 'missing_scope'})
+        : okFetch(call),
+    )
+    const {queue, written} = queued()
+    const response = await ackAndDrain(queue, {id: written, picked_up: true})
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ok: true})
+    expect(logged()).toContainEqual({channel: 'C000TEST', ts: TOP_TS, outcome: 'failed'})
+  })
+
+  test('a store failure on a picked-up ack → 500 delete_failed and no reaction', async () => {
+    const response = await ackAndDrain(fakeInboxQueue({ack: true}), {id: id(NOW_MS), picked_up: true})
+    expect(response.status).toBe(500)
+    expect(reactions()).toEqual([])
+  })
+
+  test('a non-boolean picked_up → 400 invalid_body', async () => {
+    const {queue, written} = queued()
+    const response = await ackAndDrain(queue, {id: written, picked_up: 'yes'})
+    expect(response.status).toBe(400)
+    expect(reactions()).toEqual([])
+  })
+
+  test('noted instant acks expire with the inbox entries', () => {
+    const queue = fakeInboxQueue()
+    noteAckCall(queue.rows, 'C000TEST', TOP_TS, ACK_TS, NOW_MS - INBOX_TTL_SECONDS * 1000 - 1_000)
+    // Any later put or list sweeps both.
+    listCall(queue.rows, undefined, NOW_MS)
+    expect(ackCall(queue.rows, id(NOW_MS, TOP_TS))).toBeUndefined()
   })
 })

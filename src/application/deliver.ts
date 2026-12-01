@@ -62,7 +62,7 @@ const RESERVE_MS = 2_500
 const inMs = (deps: DeliveryDeps, ms: number): string => new Date(deps.now() + ms).toISOString()
 
 /** A failing Slack call is logged, not retried, and never affects delivery (AC-32). */
-async function notice(deps: DeliveryDeps, fields: LogFields, post: () => Promise<void>): Promise<void> {
+async function notice(deps: DeliveryDeps, fields: LogFields, post: () => Promise<unknown>): Promise<void> {
   try {
     await post()
   } catch {

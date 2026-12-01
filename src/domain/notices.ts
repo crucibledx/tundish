@@ -20,3 +20,9 @@ export const NOTICES = {
   alert: (count: number, ws: Workstream): string =>
     `Slack bridge: could not deliver ${count} message(s) to ${capitalize(ws)}. Check its relay.`,
 } as const
+
+/**
+ * Added to the instant ack once the fast-lane runner has started a run for the message, so the thread shows the
+ * pickup without a second text reply. Distinct from the `eyes` a thread reply gets once its relay accepts it (D1).
+ */
+export const PICKED_UP_REACTION = 'white_check_mark'

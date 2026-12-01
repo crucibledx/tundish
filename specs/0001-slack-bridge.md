@@ -346,13 +346,19 @@ without changing what the pollers do.
   delivery.
 - `GET /inbox?since=<id>` (Bearer `BRIDGE_TOKEN`, like the ledger) returns `{ok, entries}` oldest first, ids
   strictly after `since`. A malformed `since` → 400, a store failure → 500 `list_failed`.
-- `POST /inbox/ack {id}` (same auth) deletes the entry; acking an unknown or expired id is still a 200, so a retry
-  after a crash never errors.
+- `POST /inbox/ack {id, picked_up?}` (same auth) deletes the entry; acking an unknown or expired id is still a 200,
+  so a retry after a crash never errors. `picked_up: true` means the runner started a run for the entry: after the
+  response, the Worker adds a `white_check_mark` reaction to the message's instant ack (tundish#33), so the thread
+  shows the pickup without a second text reply. The instant ack's ts is noted in `InboxQueue` when it is posted (a
+  failed note is logged as `kv_limit`), swept with the entries, and consumed by the first ack, so a retried ack never
+  reacts twice. No noted ts (a thread reply, or a failed instant ack) logs `ignored:no_instant_ack` and skips the
+  reaction, never falling back to text; a failed `reactions.add` is logged as `failed` and never fails the ack.
 - `runner/fast-lane-runner.py` (stdlib Python, `runner/fast-lane-runner.md` for setup) polls every 15 s under a
   LaunchAgent, runs only Nazar's envelopes through a local `droid exec` (two at a time, 300 s bound with a 10 s
-  kill grace), acks each entry once its run is live, and keeps cursor, kill switch and run log in
+  kill grace), acks each entry once its run is live (`picked_up: true`), and keeps cursor, kill switch and run log in
   `~/.workstream/fast-lane/`. Handled markers make redeliveries and runner restarts safe: a redelivered or
-  adopted run never executes twice. Everyone else's envelopes are acked and left to the workstream pollers.
+  adopted run never executes twice. Everyone else's envelopes are acked and left to the workstream pollers. The
+  droid answers only status questions in the thread and posts no acknowledgment; the reaction is the pickup signal.
 
 ### Deploy and secrets
 
