@@ -25,7 +25,7 @@ export const NOTICES = {
 export const RELAY_ACCEPTED_REACTION = 'eyes'
 
 /**
- * Added to the instant ack once the fast-lane runner has started a run for the message, so the thread shows the
- * pickup without a second text reply. Distinct from RELAY_ACCEPTED_REACTION, which means something else.
+ * Added to the instant ack once the fast-lane runner's run for the message has finished cleanly, so the thread shows
+ * it was handled without a second text reply. Distinct from RELAY_ACCEPTED_REACTION, which means something else.
  */
 export const PICKED_UP_REACTION = 'white_check_mark'

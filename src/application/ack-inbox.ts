@@ -34,9 +34,10 @@ export type AckDeps = {
 
 /**
  * `POST /inbox/ack {id, picked_up?}`: the runner is done with the entry, so it leaves the inbox. Idempotent — acking
- * an unknown or expired id is a 200, so a retry after a crash never errors. With `picked_up: true` (the runner started
- * a run for it) the message's instant ack gets the pickup reaction, after the response: a missing instant ack is
- * logged and skipped (a late one reacts when it is noted), a failed reaction is logged, and neither affects the ack.
+ * an unknown or expired id is a 200, so a retry after a crash never errors. With `picked_up: true` (the runner's run
+ * for it finished cleanly) the message's instant ack gets the pickup reaction, after the response: a missing instant
+ * ack is logged and skipped (a late one reacts when it is noted), a failed reaction is logged, and neither affects the
+ * ack.
  */
 export async function ackInbox(
   bodyText: string | undefined,

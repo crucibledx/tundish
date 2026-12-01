@@ -1,5 +1,15 @@
 import {execSync} from 'node:child_process'
-import {chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import {homedir, tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, describe, expect, test} from 'bun:test'
@@ -42,9 +52,14 @@ const runFile = (pid: number, waitS: number, stamp?: string) =>
     wait_s: waitS,
   })
 
+// The output of a droid exec that hit the account's usage limit (2026-12-01, exec.log).
+const LIMIT_ERROR =
+  "Error during droid execution: 402 You've reached your 5-hour standard usage limit (resets in 0h 0min) and your Extra Usage balance is empty.\nSwitch to Droid Core to continue."
+
 // The fake droid counts concurrent runs under a lock, so the two-slot semaphore is observable.
 const FAKE_DROID = `
 import fcntl, json, os, re, sys, time
+LIMIT_ERROR = ${JSON.stringify(LIMIT_ERROR)}
 state = os.environ['FAKE_DROID_STATE']
 lock = open(os.path.join(state, 'lock'), 'w')
 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -54,6 +69,7 @@ if os.path.exists(os.path.join(state, 'counter.json')):
 data['cur'] += 1
 data['max'] = max(data['max'], data['cur'])
 data['runs'] += 1
+run_number = data['runs']
 json.dump(data, open(os.path.join(state, 'counter.json'), 'w'))
 fcntl.flock(lock, fcntl.LOCK_UN)
 path = re.search(r'\\S*fastlane-\\S+\\.json', sys.argv[-1]).group(0)
@@ -73,6 +89,10 @@ data = json.load(open(os.path.join(state, 'counter.json')))
 data['cur'] -= 1
 json.dump(data, open(os.path.join(state, 'counter.json'), 'w'))
 fcntl.flock(lock, fcntl.LOCK_UN)
+# The first FAKE_DROID_FAILED_RUNS runs fail the way droid exec does, with FAKE_DROID_ERROR as the output.
+if run_number <= int(os.environ.get('FAKE_DROID_FAILED_RUNS', '0')):
+    print(os.environ.get('FAKE_DROID_ERROR', LIMIT_ERROR))
+    sys.exit(1)
 `
 
 type Request = {method: string; path: string; auth: string | null; ua: string | null; body: string}
@@ -82,11 +102,13 @@ describe('fast-lane runner', () => {
   let server: ReturnType<typeof Bun.serve>
   let requests: Request[]
   let acksToFail: number
+  let pickedUpAcksToFail: number
 
   const setup = (entries: unknown[] | string, env: Record<string, string> = {}) => {
     dir = mkdtempSync(join(tmpdir(), 'fast-lane-test-'))
     requests = []
     acksToFail = 0
+    pickedUpAcksToFail = 0
     server = Bun.serve({
       port: 0,
       fetch: async (req) => {
@@ -103,8 +125,10 @@ describe('fast-lane runner', () => {
           return typeof entries === 'string' ? new Response(entries) : Response.json({ok: true, entries})
         }
         if (url.pathname === '/inbox/ack' && req.method === 'POST') {
-          if (acksToFail > 0) {
-            acksToFail -= 1
+          const pickedUp = (JSON.parse(requests[requests.length - 1]?.body ?? '{}') as {picked_up?: boolean}).picked_up
+          if (acksToFail > 0 || (pickedUp === true && pickedUpAcksToFail > 0)) {
+            if (acksToFail > 0) acksToFail -= 1
+            else pickedUpAcksToFail -= 1
             return new Response('{}', {status: 500})
           }
           return Response.json({ok: true})
@@ -127,6 +151,9 @@ describe('fast-lane runner', () => {
       droidState,
       failAcks: (n: number) => {
         acksToFail = n
+      },
+      failPickedUpAcks: (n: number) => {
+        pickedUpAcksToFail = n
       },
       env: {
         ...process.env,
@@ -176,9 +203,15 @@ describe('fast-lane runner', () => {
     expect(get?.path).toBe('/inbox')
     expect(get?.auth).toBe(`Bearer ${TOKEN}`)
     const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
-    expect(acks.map((body) => body.id)).toEqual(entries.map((e) => e.id))
-    // Only the entries that became runs are acked as picked up, so Tundish reacts on those alone.
-    expect(acks.map((body) => body.picked_up)).toEqual([undefined, true, true])
+    // Every entry leaves the inbox with a plain ack; only the runs that finished cleanly are acked again as picked
+    // up, so Tundish reacts on those alone, once the run is done.
+    expect(acks.filter((body) => body.picked_up === undefined).map((body) => body.id)).toEqual(entries.map((e) => e.id))
+    expect(
+      acks
+        .filter((body) => body.picked_up === true)
+        .map((body) => body.id)
+        .sort(),
+    ).toEqual([entries[1]?.id, entries[2]?.id])
     expect(requests.filter((r) => r.method === 'POST').every((r) => r.auth === `Bearer ${TOKEN}`)).toBe(true)
 
     // Only the two Nazar entries became runs; the other was acked without a droid exec.
@@ -242,9 +275,8 @@ describe('fast-lane runner', () => {
     const counter = JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8'))
     expect(counter.runs).toBe(1)
     const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
-    // A redelivery of a run this runner started still says picked_up: if the first ack never reached Tundish, this
-    // one marks the pickup; if it did, Tundish already consumed the note and does not react twice.
-    expect(acks.map((body) => body.picked_up)).toEqual([true, true])
+    // The redelivery is a plain ack; the one picked-up ack follows the finished run.
+    expect(acks.map((body) => body.picked_up)).toEqual([undefined, undefined, true])
   })
 
   test('a droid that cannot be spawned loses nothing: no ack, no cursor, no leftover file', async () => {
@@ -283,9 +315,9 @@ describe('fast-lane runner', () => {
     await runOnce(env) // the redelivery: the marker says the envelope was handled
     expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
     expect(readFileSync(join(state, 'cursor'), 'utf8').trim()).toBe(first.id)
-    // The failed ack never reached Tundish, so the redelivery's ack must still mark the pickup.
+    // The finished run's picked-up ack marks the message even though the start ack failed.
     const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
-    expect(acks.map((body) => body.picked_up)).toEqual([true, true])
+    expect(acks.map((body) => body.picked_up)).toEqual([undefined, true, undefined])
   })
 
   const malformed: [string, unknown][] = [
@@ -566,9 +598,10 @@ describe('fast-lane runner', () => {
     const stdout = await runOnce(env)
 
     expect(stdout).not.toContain('adopted run')
-    // The stale marker went down with the slot: the redelivery really ran and was acked.
+    // The stale marker went down with the slot: the redelivery really ran and was acked, then marked handled.
     expect(JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')).runs).toBe(1)
-    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+    const acks = requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body))
+    expect(acks.map((body) => body.picked_up)).toEqual([undefined, true])
   })
 
   test('an adopted run that exits is reaped with its original wait and full duration', async () => {
@@ -787,5 +820,224 @@ describe('fast-lane runner', () => {
     expect(childEnv.rejected).toBeNull()
     expect(childEnv.quoted).toBe('plain-static')
     expect(existsSync('/tmp/fast-lane-pwned')).toBe(false)
+  })
+
+  describe('usage-limit retries and the done reaction', () => {
+    /** An entry from Nazar sent `ageS` seconds ago: retries are bounded by the message's age. */
+    const fresh = (ageS = 0) => entry(Date.now() - ageS * 1000, NAZAR)
+    const runsOf = (state: string) =>
+      existsSync(join(state, 'runs.jsonl'))
+        ? readFileSync(join(state, 'runs.jsonl'), 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line) as {outcome: string})
+        : []
+    const droidRuns = (droidState: string) =>
+      existsSync(join(droidState, 'counter.json'))
+        ? (JSON.parse(readFileSync(join(droidState, 'counter.json'), 'utf8')) as {runs: number}).runs
+        : 0
+    const retryFile = (state: string, e: ReturnType<typeof entry>) =>
+      join(state, 'retry', `${CHANNEL}-${e.envelope.ts}.json`)
+    const writeRetry = (state: string, e: ReturnType<typeof entry>, nextAt: number, retries = 1) => {
+      mkdirSync(join(state, 'retry'), {recursive: true})
+      writeFileSync(retryFile(state, e), JSON.stringify({id: e.id, envelope: e.envelope, retries, next_at: nextAt}))
+    }
+    const makeDue = (state: string, e: ReturnType<typeof entry>) => {
+      const retry = JSON.parse(readFileSync(retryFile(state, e), 'utf8')) as {retries: number}
+      writeRetry(state, e, 0, retry.retries)
+    }
+    const markerOf = (state: string, e: ReturnType<typeof entry>) =>
+      JSON.parse(readFileSync(join(state, 'handled', `${CHANNEL}-${e.envelope.ts}`), 'utf8')) as {state: string}
+    const acks = () =>
+      requests.filter((r) => r.method === 'POST').map((r) => JSON.parse(r.body) as {id: string; picked_up?: boolean})
+
+    test('a run that hits the usage limit runs again after the reset, and only then is marked handled', async () => {
+      const first = fresh()
+      const entries = [first]
+      const {env, state, droidState} = setup(entries, {FAKE_DROID_FAILED_RUNS: '1'})
+      const before = Date.now() / 1000
+      const stdout = await runOnce(env)
+
+      expect(runsOf(state).map((run) => run.outcome)).toEqual(['usage_limit'])
+      expect(stdout).toContain('retry 1/3 at')
+      const retry = JSON.parse(readFileSync(retryFile(state, first), 'utf8'))
+      expect(retry).toMatchObject({id: first.id, envelope: first.envelope, retries: 1})
+      // "resets in 0h 0min" is now, but a retry never comes sooner than five minutes after the failure.
+      expect(retry.next_at - before).toBeGreaterThanOrEqual(300)
+      expect(retry.next_at - before).toBeLessThan(330)
+      expect(markerOf(state, first).state).toBe('retry')
+      // The failed run left the inbox with a plain ack and earns no reaction.
+      expect(acks().map((body) => body.picked_up)).toEqual([undefined])
+      expect(readFileSync(join(state, 'exec.log'), 'utf8')).toContain('402')
+
+      // Not due yet: nothing runs, and a redelivery of the entry is acked without a second run.
+      await runOnce(env)
+      expect(droidRuns(droidState)).toBe(1)
+      expect(readdirSync(join(state, 'retry'))).toHaveLength(1)
+
+      makeDue(state, first)
+      entries.length = 0
+      await runOnce(env)
+      expect(droidRuns(droidState)).toBe(2)
+      expect(readdirSync(join(state, 'retry'))).toEqual([])
+      expect(runsOf(state).map((run) => run.outcome)).toEqual(['usage_limit', 'done'])
+      expect(markerOf(state, first).state).toBe('done')
+      expect(acks().filter((body) => body.picked_up === true)).toEqual([{id: first.id, picked_up: true}])
+    })
+
+    test('the retry waits for the reset the 402 names, plus a minute', async () => {
+      const first = fresh()
+      const {env, state} = setup([first], {
+        FAKE_DROID_FAILED_RUNS: '1',
+        FAKE_DROID_ERROR: LIMIT_ERROR.replace('resets in 0h 0min', 'resets in 2h 13min'),
+      })
+      const before = Date.now() / 1000
+      await runOnce(env)
+
+      const retry = JSON.parse(readFileSync(retryFile(state, first), 'utf8'))
+      expect(retry.next_at - before).toBeGreaterThanOrEqual(2 * 3600 + 13 * 60 + 60)
+      expect(retry.next_at - before).toBeLessThan(2 * 3600 + 13 * 60 + 90)
+    })
+
+    test('retries are bounded: after the last one the envelope is dropped and logged', async () => {
+      const first = fresh()
+      const entries = [first]
+      const {env, state, droidState} = setup(entries, {FAKE_DROID_FAILED_RUNS: '99', FAST_LANE_RETRY_MAX: '2'})
+      await runOnce(env)
+      entries.length = 0
+      makeDue(state, first)
+      await runOnce(env)
+      makeDue(state, first)
+      const stdout = await runOnce(env)
+
+      expect(droidRuns(droidState)).toBe(3)
+      expect(stdout).toContain('hit the usage limit after 2 retries; giving up')
+      expect(readdirSync(join(state, 'retry'))).toEqual([])
+      expect(markerOf(state, first).state).toBe('done')
+      expect(runsOf(state).map((run) => run.outcome)).toEqual(['usage_limit', 'usage_limit', 'usage_limit'])
+      expect(acks().filter((body) => body.picked_up === true)).toEqual([])
+    })
+
+    test('a message too old for a retry after the reset is not retried', async () => {
+      const old = fresh(7 * 60 * 60)
+      const {env, state} = setup([old], {FAKE_DROID_FAILED_RUNS: '1'})
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('would be too late; giving up')
+      expect(readdirSync(join(state, 'retry'))).toEqual([])
+      expect(markerOf(state, old).state).toBe('done')
+    })
+
+    test('a pending retry whose message aged out is dropped without a run', async () => {
+      const old = fresh(7 * 60 * 60)
+      const {env, state, droidState} = setup([])
+      writeRetry(state, old, 0)
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('the message is too old')
+      expect(droidRuns(droidState)).toBe(0)
+      expect(existsSync(retryFile(state, old))).toBe(false)
+    })
+
+    test('any other failure is not retried and earns no reaction', async () => {
+      const first = fresh()
+      const {env, state} = setup([first], {
+        FAKE_DROID_FAILED_RUNS: '1',
+        FAKE_DROID_ERROR: 'Error during droid execution: 500 internal error',
+      })
+      await runOnce(env)
+
+      expect(runsOf(state).map((run) => run.outcome)).toEqual(['failed:1'])
+      expect(readdirSync(join(state, 'retry'))).toEqual([])
+      expect(markerOf(state, first).state).toBe('done')
+      expect(acks().map((body) => body.picked_up)).toEqual([undefined])
+    })
+
+    test('the STOP file holds a due retry', async () => {
+      const first = fresh()
+      const {env, state, droidState} = setup([])
+      writeRetry(state, first, 0)
+      writeFileSync(join(state, 'STOP'), '')
+      await runOnce(env)
+
+      expect(droidRuns(droidState)).toBe(0)
+      expect(existsSync(retryFile(state, first))).toBe(true)
+      expect(requests).toHaveLength(0)
+    })
+
+    test('a due retry waits for a free slot and never holds the poll', async () => {
+      const first = fresh()
+      const {env, state, droidState} = setup([], {FAST_LANE_SLOTS: '1'})
+      // The only slot is held by a live survivor of a previous runner.
+      const survivor = join(state, 'active', '1764092399000:C000TESTFASTLANE:1764092399.000100')
+      mkdirSync(survivor, {recursive: true})
+      writeFileSync(join(survivor, 'run.json'), runFile(process.pid, 1))
+      writeRetry(state, first, 0)
+      await runOnce(env)
+
+      expect(droidRuns(droidState)).toBe(0)
+      expect(existsSync(retryFile(state, first))).toBe(true)
+      expect(requests.filter((r) => r.method === 'GET')).toHaveLength(1)
+    })
+
+    test('a failed picked-up ack is sent again on the next loop', async () => {
+      const first = fresh()
+      const entries = [first]
+      const {env, state, failPickedUpAcks} = setup(entries)
+      failPickedUpAcks(1)
+      await runOnce(env)
+      expect(readdirSync(join(state, 'done-acks'))).toEqual([first.id])
+
+      entries.length = 0
+      await runOnce(env)
+      expect(readdirSync(join(state, 'done-acks'))).toEqual([])
+      expect(acks().map((body) => body.picked_up)).toEqual([undefined, true, true])
+    })
+
+    test('a picked-up ack older than the instant-ack note is dropped, never sent', async () => {
+      const first = fresh()
+      const {env, state} = setup([])
+      mkdirSync(join(state, 'done-acks'), {recursive: true})
+      const pending = join(state, 'done-acks', first.id)
+      writeFileSync(pending, '')
+      const twoHoursAgo = Date.now() / 1000 - 2 * 60 * 60
+      utimesSync(pending, twoHoursAgo, twoHoursAgo)
+      const stdout = await runOnce(env)
+
+      expect(stdout).toContain('too old to react')
+      expect(acks()).toEqual([])
+      expect(existsSync(pending)).toBe(false)
+    })
+
+    test('usage_limit_delay reads the reset from the 402 and never goes under five minutes', async () => {
+      const script = [
+        'import importlib.util, json',
+        `spec = importlib.util.spec_from_file_location('flr', ${JSON.stringify(RUNNER)})`,
+        'm = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(m)',
+        `cases = ${JSON.stringify([
+          LIMIT_ERROR,
+          LIMIT_ERROR.replace('0h 0min', '0h 30min'),
+          LIMIT_ERROR.replace('0h 0min', '4h 59min'),
+          "Error during droid execution: 402 You've reached your usage limit.",
+          'Error during droid execution: 500 internal error',
+          'resets in 1h 0min, but no 402',
+        ])}`,
+        'print(json.dumps([m.usage_limit_delay(c) for c in cases]))',
+      ].join('\n')
+      const proc = Bun.spawn(['/usr/bin/python3', '-c', script], {
+        env: {...process.env, FAST_LANE_TIMEOUT_CMD: ''},
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ])
+      expect(stderr).toBe('')
+      expect(exitCode).toBe(0)
+      expect(JSON.parse(stdout)).toEqual([300, 1860, 4 * 3600 + 59 * 60 + 60, 300, null, null])
+    })
   })
 })
