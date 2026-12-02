@@ -560,16 +560,14 @@ describe('fast-lane runner', () => {
     expect(runs[0]?.duration_s).toBeLessThan(10)
     // The supervisor outlives the TERM, so the KILL after the grace reaches the droid too.
     const pid = Number(readFileSync(join(dir, 'stubborn.pid'), 'utf8'))
-    const alive = () => {
-      try {
-        process.kill(pid, 0)
-        return true
-      } catch {
-        return false
-      }
-    }
-    for (let i = 0; i < 20 && alive(); i++) await Bun.sleep(100)
-    expect(alive()).toBe(false)
+    // Gone, or a zombie: killed, but its new parent has not reaped it yet (kill(pid, 0) still succeeds
+    // on a zombie, and on Linux the orphan's reaper may be slow).
+    const psState = () =>
+      Bun.spawnSync(['ps', '-o', 'stat=', '-p', String(pid)])
+        .stdout.toString()
+        .trim()
+    for (let i = 0; i < 20 && /^[^Z]/.test(psState()); i++) await Bun.sleep(100)
+    expect(psState()).toMatch(/^(Z.*)?$/)
   })
 
   for (const [stage, slow] of [
