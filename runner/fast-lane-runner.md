@@ -34,7 +34,7 @@ grace cover the whole run: tool listing, droid, forward and report) that:
 1. runs `droid exec --list-tools` and removes every listed tool except `Read`, `Grep`, `ToolSearch`, `Script` and
    `WaitForScript` (`--remove-tools`, computed per run, so a tool a Droid update adds is removed too; a listing that
    cannot be read fails the run before the droid starts);
-2. writes a per-run `--settings` file next to the envelope with one `PreToolUse` hook on every tool (`matcher: "*"`,
+2. writes a `--settings` file, in an owner-only per-run directory with an unpredictable name, with one `PreToolUse` hook on every tool (`matcher: "*"`,
    `onFailure: "block"`, `hooksDisabled: false`). The hook is the runner itself in `--guard` mode, bound to the
    envelope's channel and thread. It runs outside the model for every call, calls made inside `Script` included,
    and allows only:
@@ -54,7 +54,10 @@ grace cover the whole run: tool listing, droid, forward and report) that:
    `FAST_LANE_RESULT {"reply_ts": …, "summary": …}` line;
 4. forwards the envelope with `forward.py` (`FAST_LANE_FORWARD_CMD`), passing the reported ts only when it is a Slack
    ts or `-`. A missing or malformed result line is forwarded as "nothing posted", so the orchestrator reads the
-   thread before answering. Then it deletes the envelope, the settings file and the post marker.
+   thread before answering. Then it deletes the envelope and the run directory.
+
+The `--run` process survives the timeout's TERM and keeps waiting on its children (it forwards and reports
+nothing after it), so GNU timeout's KILL after the grace still reaches a droid that ignores TERM.
 
 Why a hook and not `--only-tools`: connector tools (Slack among them) are not addressable by `--only-tools`,
 `--add-tools` or `--remove-tools` (`Unknown tool identifier`), and `--only-tools` also turns off `ToolSearch`, the

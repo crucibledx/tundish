@@ -30,8 +30,10 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -568,13 +570,13 @@ def guard_decision(call: object, channel: str, thread_ts: str, envelope_file: st
     return f'{name} is not available in the fast lane'
 
 
-def guard_main(channel: str, thread_ts: str, envelope_file: str) -> int:
+def guard_main(channel: str, thread_ts: str, envelope_file: str, posted: str) -> int:
     """--guard: the hook command. Reads the PreToolUse input on stdin and prints the decision."""
     try:
         call = json.load(sys.stdin)
     except ValueError:
         call = None
-    reason = guard_decision(call, channel, thread_ts, envelope_file, envelope_file + '.posted')
+    reason = guard_decision(call, channel, thread_ts, envelope_file, posted)
     decision = {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow' if reason is None else 'deny'}
     if reason is not None:
         decision['permissionDecisionReason'] = f'fast lane: {reason}'
@@ -582,11 +584,11 @@ def guard_main(channel: str, thread_ts: str, envelope_file: str) -> int:
     return 0
 
 
-def guard_settings(envelope_file: str, channel: str, thread_ts: str) -> dict:
+def guard_settings(envelope_file: str, channel: str, thread_ts: str, posted: str) -> dict:
     """The --settings file for one run: the guard on every tool call. hooksDisabled false keeps a
     project setting from turning it off, and onFailure block denies a call when the guard fails."""
     command = shlex.join(
-        [sys.executable, os.path.abspath(__file__), '--guard', channel, thread_ts, envelope_file]
+        [sys.executable, os.path.abspath(__file__), '--guard', channel, thread_ts, envelope_file, posted]
     )
     hook = {'type': 'command', 'command': command, 'timeout': GUARD_S, 'onFailure': 'block'}
     return {'hooks': {'hooksDisabled': False, 'PreToolUse': [{'matcher': '*', 'hooks': [hook]}]}}
@@ -597,8 +599,16 @@ def run_one(envelope_file: str, prompt: str) -> int:
     process forwards, so the droid needs no shell. Its stdout is the run's out.log. Exit code: the
     droid's (a usage limit leaves the 402 in the output), FORWARD_FAILED_RC when only the forward
     failed, 0 when the message was answered or left alone and forwarded."""
-    settings = envelope_file + '.settings.json'
+    # TERM from the run timeout must not end this supervisor before its children: GNU timeout stops
+    # waiting once its direct child exits, and its KILL after the grace would never reach a droid
+    # that ignores TERM. The run stops instead, and the group KILL ends whatever is left.
+    signal.signal(signal.SIGTERM, terminate)
+    # The guard settings and post marker live in an owner-only directory with an unpredictable name,
+    # never at a guessable path in the shared TMP_DIR.
+    run_dir: Optional[str] = None
     try:
+        run_dir = tempfile.mkdtemp(prefix='fastlane-run-', dir=TMP_DIR)
+        settings, posted = os.path.join(run_dir, 'settings.json'), os.path.join(run_dir, 'posted')
         try:
             envelope = json.loads(Path(envelope_file).read_text())
             ws, channel, thread_ts = (str(envelope.get(key)) for key in ('ws', 'channel', 'thread_ts'))
@@ -613,7 +623,11 @@ def run_one(envelope_file: str, prompt: str) -> int:
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             log(f'could not list the droid tools: {exc}; not running the droid')
             return 1
-        write_private(Path(settings), json.dumps(guard_settings(envelope_file, channel, thread_ts)))
+        fd = os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as fh:
+            json.dump(guard_settings(envelope_file, channel, thread_ts, posted), fh)
+        if TERMINATED:
+            return 128 + signal.SIGTERM
         droid = subprocess.Popen(
             droid_command(prompt, timeout_cmd=None, remove_tools=remove, settings=settings),
             stdout=subprocess.PIPE,
@@ -627,6 +641,8 @@ def run_one(envelope_file: str, prompt: str) -> int:
             sys.stdout.flush()
             chunks.append(chunk)
         rc = droid.wait()
+        if TERMINATED:
+            return 128 + signal.SIGTERM
         if rc != 0:
             return rc if rc > 0 else 128 - rc
         reply_ts, summary = parse_result(b''.join(chunks).decode('utf-8', 'replace'))
@@ -642,6 +658,8 @@ def run_one(envelope_file: str, prompt: str) -> int:
         except (OSError, subprocess.SubprocessError) as exc:
             log(f'forward failed: {exc}')
             forwarded = False
+        if TERMINATED:
+            return 128 + signal.SIGTERM
         if not forwarded:
             log(f'forward to {ws} failed; reporting it')
             report_forward_failure(ws)
@@ -649,8 +667,17 @@ def run_one(envelope_file: str, prompt: str) -> int:
         return 0
     finally:
         sys.stdout.flush()
-        for path in (envelope_file, settings, envelope_file + '.posted'):
-            Path(path).unlink(missing_ok=True)
+        Path(envelope_file).unlink(missing_ok=True)
+        if run_dir is not None:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+
+TERMINATED = False
+
+
+def terminate(_signum: int, _frame: object) -> None:
+    global TERMINATED
+    TERMINATED = True
 
 
 class StopRequested(Exception):
@@ -1043,6 +1070,6 @@ def main() -> None:
 if __name__ == '__main__':
     if len(sys.argv) == 4 and sys.argv[1] == '--run':
         sys.exit(run_one(sys.argv[2], sys.argv[3]))
-    if len(sys.argv) == 5 and sys.argv[1] == '--guard':
-        sys.exit(guard_main(sys.argv[2], sys.argv[3], sys.argv[4]))
+    if len(sys.argv) == 6 and sys.argv[1] == '--guard':
+        sys.exit(guard_main(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
     main()

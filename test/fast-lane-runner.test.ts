@@ -74,8 +74,12 @@ if '--list-tools' in sys.argv:
 with open(os.path.join(state, 'argv.jsonl'), 'a') as fh:
     fh.write(json.dumps(sys.argv[1:-1]) + '\\n')
 if '--settings' in sys.argv:
+    settings_path = sys.argv[sys.argv.index('--settings') + 1]
     with open(os.path.join(state, 'settings.jsonl'), 'a') as fh:
-        fh.write(open(sys.argv[sys.argv.index('--settings') + 1]).read().strip() + '\\n')
+        fh.write(open(settings_path).read().strip() + '\\n')
+    with open(os.path.join(state, 'settings-dir.jsonl'), 'a') as fh:
+        run_dir = os.path.dirname(settings_path)
+        fh.write(json.dumps({'name': os.path.basename(run_dir), 'mode': os.stat(run_dir).st_mode & 0o777}) + '\\n')
 lock = open(os.path.join(state, 'lock'), 'w')
 fcntl.flock(lock, fcntl.LOCK_EX)
 data = {'cur': 0, 'max': 0, 'runs': 0}
@@ -534,11 +538,12 @@ describe('fast-lane runner', () => {
     writeFileSync(
       stubborn,
       [
-        'import signal, sys, time',
+        'import os, signal, sys, time',
         "if '--list-tools' in sys.argv:",
         "    print('  \\u2022 Read - status: allowed')",
         '    sys.exit(0)',
         'signal.signal(signal.SIGTERM, signal.SIG_IGN)',
+        `open(${JSON.stringify(join(dir, 'stubborn.pid'))}, 'w').write(str(os.getpid()))`,
         'time.sleep(30)',
         '',
       ].join('\n'),
@@ -553,6 +558,18 @@ describe('fast-lane runner', () => {
     // TERM at 1 s, KILL after a 1 s grace: far under the 31 s an unbound run would take.
     expect(runs.map((run) => run.outcome)).toEqual(['timeout'])
     expect(runs[0]?.duration_s).toBeLessThan(10)
+    // The supervisor outlives the TERM, so the KILL after the grace reaches the droid too.
+    const pid = Number(readFileSync(join(dir, 'stubborn.pid'), 'utf8'))
+    const alive = () => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    for (let i = 0; i < 20 && alive(); i++) await Bun.sleep(100)
+    expect(alive()).toBe(false)
   })
 
   for (const [stage, slow] of [
@@ -1387,6 +1404,11 @@ describe('fast-lane runner', () => {
       expect(group.matcher).toBe('*')
       expect(group.hooks[0].onFailure).toBe('block')
       expect(group.hooks[0].command).toContain(`--guard ${CHANNEL} ${first.envelope.thread_ts} `)
+      // The settings and the post marker live in an owner-only directory with an unpredictable name.
+      const [runDir] = lines(join(droidState, 'settings-dir.jsonl'))
+      expect(runDir.name).toMatch(/^fastlane-run-/)
+      expect(runDir.mode).toBe(0o700)
+      expect(group.hooks[0].command).toContain(`${runDir.name}/posted`)
     })
 
     test('the guard allows the state files, this thread and one reply in it, and denies everything else', async () => {
@@ -1446,7 +1468,15 @@ describe('fast-lane runner', () => {
     test('the --guard hook command prints a PreToolUse decision', async () => {
       const decide = async (call: string) => {
         const proc = Bun.spawn(
-          ['/usr/bin/python3', RUNNER, '--guard', CHANNEL, '1.1', join(tmpdir(), 'fastlane-x.json')],
+          [
+            '/usr/bin/python3',
+            RUNNER,
+            '--guard',
+            CHANNEL,
+            '1.1',
+            join(tmpdir(), 'fastlane-x.json'),
+            join(tmpdir(), 'fastlane-x-posted'),
+          ],
           {
             env: {...process.env, FAST_LANE_TIMEOUT_CMD: ''},
             stdin: new TextEncoder().encode(call),
