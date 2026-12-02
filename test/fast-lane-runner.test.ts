@@ -64,6 +64,14 @@ const FAKE_DROID = `
 import fcntl, json, os, re, sys, time
 LIMIT_ERROR = ${JSON.stringify(LIMIT_ERROR)}
 state = os.environ['FAKE_DROID_STATE']
+# droid exec --list-tools, in the real layout: a category line, then one bullet per tool.
+if '--list-tools' in sys.argv:
+    print('Available tools for Fake\\nAutonomy: auto high\\n\\nRead\\n  \\u2022 Read - status: allowed')
+    print('  \\u2022 Grep - status: allowed\\n  \\u2022 FetchUrl (Web Fetch) - status: allowed\\n\\nExecute')
+    print('  \\u2022 Execute - status: allowed\\n  \\u2022 Script - status: allowed\\n  \\u2022 ToolSearch - status: allowed')
+    sys.exit(int(os.environ.get('FAKE_LIST_TOOLS_RC', '0')))
+with open(os.path.join(state, 'argv.jsonl'), 'a') as fh:
+    fh.write(json.dumps(sys.argv[1:-1]) + '\\n')
 lock = open(os.path.join(state, 'lock'), 'w')
 fcntl.flock(lock, fcntl.LOCK_EX)
 data = {'cur': 0, 'max': 0, 'runs': 0}
@@ -98,7 +106,48 @@ fcntl.flock(lock, fcntl.LOCK_UN)
 if run_number <= int(os.environ.get('FAKE_DROID_FAILED_RUNS', '0')):
     print(os.environ.get('FAKE_DROID_ERROR', LIMIT_ERROR))
     sys.exit(1)
+print('Answered in the thread.')
+print(os.environ.get('FAKE_DROID_RESULT', 'FAST_LANE_RESULT {"reply_ts": "1796000000.000200", "summary": "answered"}'))
 `
+
+// Root's forward.py and report-problem.sh stand-ins: they record their arguments.
+const FAKE_FORWARD = `
+import json, os, sys
+state = os.environ['FAKE_DROID_STATE']
+envelope = json.load(open(sys.argv[1]))
+with open(os.path.join(state, 'forwards.jsonl'), 'a') as fh:
+    fh.write(json.dumps({'ts': envelope['ts'], 'reply_ts': sys.argv[2], 'summary': ' '.join(sys.argv[3:])}) + '\\n')
+status = os.environ.get('FAKE_FORWARD_STATUS', '200')
+print(envelope['ws'], status)
+sys.exit(0 if status == '200' else 1)
+`
+const FAKE_REPORT = `
+import json, os, sys
+with open(os.path.join(os.environ['FAKE_DROID_STATE'], 'reports.jsonl'), 'a') as fh:
+    fh.write(json.dumps(sys.argv[1:]) + '\\n')
+`
+
+/** Runs Python against the runner loaded as module `m` (main() does not run) and returns its stdout. */
+const pyEval = async (code: string) => {
+  const script = [
+    'import importlib.util, json',
+    `spec = importlib.util.spec_from_file_location('flr', ${JSON.stringify(RUNNER)})`,
+    'm = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(m)',
+    code,
+  ].join('\n')
+  const env: Record<string, string | undefined> = {...process.env, FAST_LANE_TIMEOUT_CMD: ''}
+  delete env.FAST_LANE_DROID_CMD
+  const proc = Bun.spawn(['/usr/bin/python3', '-c', script], {env, stdout: 'pipe', stderr: 'pipe'})
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  expect(stderr).toBe('')
+  expect(exitCode).toBe(0)
+  return stdout
+}
 
 type Request = {method: string; path: string; auth: string | null; ua: string | null; body: string}
 
@@ -156,6 +205,8 @@ describe('fast-lane runner', () => {
     )
     const fakeDroid = join(dir, 'fake-droid.py')
     writeFileSync(fakeDroid, FAKE_DROID)
+    writeFileSync(join(dir, 'fake-forward.py'), FAKE_FORWARD)
+    writeFileSync(join(dir, 'fake-report.py'), FAKE_REPORT)
     return {
       state,
       droidState,
@@ -172,6 +223,8 @@ describe('fast-lane runner', () => {
         FAST_LANE_BRIDGE_JSON: join(dir, 'bridge.json'),
         FAST_LANE_TMP_DIR: join(dir, 'tmp'),
         FAST_LANE_DROID_CMD: `/usr/bin/python3 ${fakeDroid}`,
+        FAST_LANE_FORWARD_CMD: `/usr/bin/python3 ${join(dir, 'fake-forward.py')}`,
+        FAST_LANE_REPORT_CMD: `/usr/bin/python3 ${join(dir, 'fake-report.py')}`,
         FAST_LANE_TIMEOUT_CMD: '',
         // Hermetic by default: a dev machine's real daemon.env must never leak into a fake droid.
         FAST_LANE_DAEMON_ENV: '',
@@ -398,6 +451,11 @@ describe('fast-lane runner', () => {
     const auto = cmd.indexOf('--auto')
     expect(auto).toBeGreaterThanOrEqual(0)
     expect(cmd[auto + 1]).toBe('high')
+    // The per-run tool removal goes before the prompt.
+    const restricted = JSON.parse(
+      await pyEval('print(json.dumps(m.droid_command("PROMPT", None, ("Execute", "FetchUrl"))))'),
+    )
+    expect(restricted.slice(-3)).toEqual(['--remove-tools', 'Execute,FetchUrl', 'PROMPT'])
 
     const plist = readFileSync(
       join(import.meta.dir, '..', 'runner', 'com.crucible.fast-lane-runner.daemon.plist'),
@@ -434,6 +492,11 @@ describe('fast-lane runner', () => {
     expect(prompt).toContain('post nothing and decide nothing')
     // forward.py records "replied": false for "-", so the orchestrator knows nobody answered yet.
     expect(prompt).toContain('<answer ts, or - when you posted nothing>')
+    // The runner forwards; the droid has no shell to run forward.py, gh or report-problem.sh with.
+    expect(prompt).toContain('FAST_LANE_RESULT')
+    expect(prompt).not.toContain('forward.py')
+    expect(prompt).not.toContain('`gh`')
+    expect(prompt).not.toContain('report-problem')
   })
 
   const TIMEOUT_BIN = [
@@ -465,7 +528,18 @@ describe('fast-lane runner', () => {
       FAST_LANE_KILL_AFTER_S: '1',
     })
     const stubborn = join(dir, 'stubborn.py')
-    writeFileSync(stubborn, 'import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n')
+    writeFileSync(
+      stubborn,
+      [
+        'import signal, sys, time',
+        "if '--list-tools' in sys.argv:",
+        "    print('  \\u2022 Read - status: allowed')",
+        '    sys.exit(0)',
+        'signal.signal(signal.SIGTERM, signal.SIG_IGN)',
+        'time.sleep(30)',
+        '',
+      ].join('\n'),
+    )
     env.FAST_LANE_DROID_CMD = `/usr/bin/python3 ${stubborn}`
     await runOnce(env)
 
@@ -1245,6 +1319,114 @@ describe('fast-lane runner', () => {
         null,
         null,
       ])
+    })
+  })
+  describe('least privilege: the droid answers, the runner forwards', () => {
+    const lines = (path: string) =>
+      existsSync(path)
+        ? readFileSync(path, 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+        : []
+    const outcomes = (state: string) => lines(join(state, 'runs.jsonl')).map((run) => run.outcome)
+    const pickedUp = () =>
+      requests.filter((r) => r.method === 'POST').filter((r) => (JSON.parse(r.body) as {picked_up?: boolean}).picked_up)
+
+    test('a clean run is forwarded with what the droid posted, and only then reacts', async () => {
+      const first = recent(0)
+      const {env, state, droidState} = setup([first])
+      await runOnce(env)
+
+      expect(lines(join(droidState, 'forwards.jsonl'))).toEqual([
+        {ts: first.envelope.ts, reply_ts: '1796000000.000200', summary: 'answered'},
+      ])
+      // Every tool the listing names except the read-only ones and the connector path is removed.
+      const argv = lines(join(droidState, 'argv.jsonl'))[0] as string[]
+      expect(argv.slice(argv.indexOf('--remove-tools'), argv.indexOf('--remove-tools') + 2)).toEqual([
+        '--remove-tools',
+        'FetchUrl,Execute',
+      ])
+      expect(outcomes(state)).toEqual(['done'])
+      expect(pickedUp()).toHaveLength(1)
+      expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
+      expect(readFileSync(join(state, 'exec.log'), 'utf8')).toContain('root 200')
+    })
+
+    test('a run without a valid result line is forwarded as "nothing posted"', async () => {
+      const first = recent(0)
+      const {env, state, droidState} = setup([first], {
+        FAKE_DROID_RESULT: 'FAST_LANE_RESULT {"reply_ts": "$(touch /tmp/x)", "summary": "injected"}',
+      })
+      await runOnce(env)
+
+      const [forward] = lines(join(droidState, 'forwards.jsonl'))
+      expect(forward.reply_ts).toBe('-')
+      expect(forward.summary).toContain('reported no result')
+      expect(outcomes(state)).toEqual(['done'])
+    })
+
+    test('a failed forward is reported and earns no reaction and no retry', async () => {
+      const first = recent(0)
+      const {env, state, droidState} = setup([first], {FAKE_FORWARD_STATUS: '500'})
+      await runOnce(env)
+
+      expect(outcomes(state)).toEqual(['forward_failed'])
+      const [report] = lines(join(droidState, 'reports.jsonl')) as string[][]
+      expect(report).toContain('fast-lane-forward')
+      expect(report).toContain('forward to root failed')
+      expect(pickedUp()).toEqual([])
+      expect(readdirSync(join(state, 'retry'))).toEqual([])
+      expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
+    })
+
+    test('a tool listing that cannot be read never starts the droid', async () => {
+      const first = recent(0)
+      const {env, state, droidState} = setup([first], {FAKE_LIST_TOOLS_RC: '1'})
+      await runOnce(env)
+
+      expect(existsSync(join(droidState, 'counter.json'))).toBe(false)
+      expect(existsSync(join(droidState, 'forwards.jsonl'))).toBe(false)
+      expect(outcomes(state)).toEqual(['failed:1'])
+      expect(readFileSync(join(state, 'exec.log'), 'utf8')).toContain('could not list the droid tools')
+      expect(pickedUp()).toEqual([])
+    })
+
+    test('a run at the usage limit forwards nothing; its successful retry forwards once', async () => {
+      const first = recent(0)
+      const entries = [first]
+      const {env, state, droidState} = setup(entries, {FAKE_DROID_FAILED_RUNS: '1'})
+      await runOnce(env)
+      expect(outcomes(state)).toEqual(['usage_limit'])
+      expect(existsSync(join(droidState, 'forwards.jsonl'))).toBe(false)
+
+      const retryPath = join(state, 'retry', `${CHANNEL}-${first.envelope.ts}.json`)
+      writeFileSync(retryPath, JSON.stringify({...JSON.parse(readFileSync(retryPath, 'utf8')), next_at: 0}))
+      entries.length = 0
+      await runOnce(env)
+      expect(outcomes(state)).toEqual(['usage_limit', 'done'])
+      expect(lines(join(droidState, 'forwards.jsonl'))).toHaveLength(1)
+      expect(pickedUp()).toHaveLength(1)
+    })
+
+    test('parse_result trusts only a Slack ts or "-", takes the last valid line, and bounds the summary', async () => {
+      const cases = [
+        'FAST_LANE_RESULT {"reply_ts": "1796000000.000200", "summary": "ok"}',
+        'FAST_LANE_RESULT {"reply_ts": "-", "summary": "left alone"}',
+        'FAST_LANE_RESULT {"reply_ts": "1.2", "summary": "first"}\nFAST_LANE_RESULT {"reply_ts": "--help", "summary": "x"}',
+        `FAST_LANE_RESULT {"reply_ts": "-", "summary": "${'a '.repeat(400)}"}`,
+        'FAST_LANE_RESULT {"reply_ts": 5, "summary": "number"}',
+        'no result at all',
+      ]
+      const parsed = JSON.parse(
+        await pyEval(`print(json.dumps([m.parse_result(c) for c in ${JSON.stringify(cases)}]))`),
+      ) as [string, string][]
+      expect(parsed[0]).toEqual(['1796000000.000200', 'ok'])
+      expect(parsed[1]).toEqual(['-', 'left alone'])
+      expect(parsed[2]).toEqual(['1.2', 'first'])
+      expect(parsed[3]?.[1]).toHaveLength(500)
+      expect(parsed[4]?.[0]).toBe('-')
+      expect(parsed[5]?.[0]).toBe('-')
     })
   })
 })

@@ -361,15 +361,17 @@ without changing what the pollers do.
   never fails the ack.
 - `runner/fast-lane-runner.py` (stdlib Python, `runner/fast-lane-runner.md` for setup) polls every 15 s under a
   LaunchDaemon, runs only Nazar's envelopes through a local `droid exec` (two at a time, 300 s bound with a 10 s
-  kill grace), acks each entry once its run is live, acks it again with `picked_up: true` once the run exits 0, and
-  keeps cursor, kill switch and run log in `~/.workstream/fast-lane/`. Handled markers make redeliveries and runner
+  kill grace), acks each entry once its run is live, acks it again with `picked_up: true` once the run exits 0 and its
+  forward to the relay succeeds, and keeps cursor, kill switch and run log in `~/.workstream/fast-lane/`. Handled markers make redeliveries and runner
   restarts safe: a redelivered or adopted run never executes twice. A run that fails with the Droid usage limit (a
   402) runs again from a local copy of its envelope after the reset the error names (`resets in Xh Ymin`, plus a
   minute; 5, 20, then 80 minutes when it names none), never sooner than 5 minutes after the failure, at most 3 more
   times, and not for a message older than 6 hours; one pending retry per message, held by the kill switch, started
   only while another run slot stays free for new messages. Any other failure, a timeout included, is recorded and
   dropped. Everyone else's envelopes are acked and left to the workstream pollers. The droid answers
-  only status questions in the thread and posts no acknowledgment; the reaction is the handled signal.
+  only status questions in the thread and posts no acknowledgment; the reaction is the handled signal. The droid runs
+  with read-only tools plus the Slack connector (no shell, edits or agents) and reports its answer's ts; the runner
+  forwards the envelope to the relay itself, and a failed forward is reported and never reacts.
 
 ### Deploy and secrets
 
