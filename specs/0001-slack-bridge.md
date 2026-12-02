@@ -370,8 +370,9 @@ without changing what the pollers do.
   only while another run slot stays free for new messages. Any other failure, a timeout included, is recorded and
   dropped. Everyone else's envelopes are acked and left to the workstream pollers. The droid answers
   only status questions in the thread and posts no acknowledgment; the reaction is the handled signal. The droid runs
-  with read-only tools plus the Slack connector (no shell, edits or agents) and reports its answer's ts; the runner
-  forwards the envelope to the relay itself, and a failed forward is reported and never reacts.
+  with no autonomy flag under a per-run tool hook that lets it read only its envelope, the state files and its own
+  thread and post one reply there, and it reports that reply's ts; the runner forwards the envelope to the relay
+  itself, and a failed forward is reported and never reacts.
 
 ### Deploy and secrets
 

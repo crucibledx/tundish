@@ -66,12 +66,16 @@ LIMIT_ERROR = ${JSON.stringify(LIMIT_ERROR)}
 state = os.environ['FAKE_DROID_STATE']
 # droid exec --list-tools, in the real layout: a category line, then one bullet per tool.
 if '--list-tools' in sys.argv:
+    time.sleep(float(os.environ.get('FAKE_LIST_TOOLS_SLEEP', '0')))
     print('Available tools for Fake\\nAutonomy: auto high\\n\\nRead\\n  \\u2022 Read - status: allowed')
     print('  \\u2022 Grep - status: allowed\\n  \\u2022 FetchUrl (Web Fetch) - status: allowed\\n\\nExecute')
     print('  \\u2022 Execute - status: allowed\\n  \\u2022 Script - status: allowed\\n  \\u2022 ToolSearch - status: allowed')
     sys.exit(int(os.environ.get('FAKE_LIST_TOOLS_RC', '0')))
 with open(os.path.join(state, 'argv.jsonl'), 'a') as fh:
     fh.write(json.dumps(sys.argv[1:-1]) + '\\n')
+if '--settings' in sys.argv:
+    with open(os.path.join(state, 'settings.jsonl'), 'a') as fh:
+        fh.write(open(sys.argv[sys.argv.index('--settings') + 1]).read().strip() + '\\n')
 lock = open(os.path.join(state, 'lock'), 'w')
 fcntl.flock(lock, fcntl.LOCK_EX)
 data = {'cur': 0, 'max': 0, 'runs': 0}
@@ -112,8 +116,9 @@ print(os.environ.get('FAKE_DROID_RESULT', 'FAST_LANE_RESULT {"reply_ts": "179600
 
 // Root's forward.py and report-problem.sh stand-ins: they record their arguments.
 const FAKE_FORWARD = `
-import json, os, sys
+import json, os, sys, time
 state = os.environ['FAKE_DROID_STATE']
+time.sleep(float(os.environ.get('FAKE_FORWARD_SLEEP', '0')))
 envelope = json.load(open(sys.argv[1]))
 with open(os.path.join(state, 'forwards.jsonl'), 'a') as fh:
     fh.write(json.dumps({'ts': envelope['ts'], 'reply_ts': sys.argv[2], 'summary': ' '.join(sys.argv[3:])}) + '\\n')
@@ -447,15 +452,13 @@ describe('fast-lane runner', () => {
     const cmd = JSON.parse(stdout) as string[]
     expect(cmd.some((token) => token.includes('~'))).toBe(false)
     expect(cmd[cmd.length - 1]).toBe('PROMPT')
-    // Only --auto high lets a non-interactive exec post the Slack reply; lower levels block or cancel it.
-    const auto = cmd.indexOf('--auto')
-    expect(auto).toBeGreaterThanOrEqual(0)
-    expect(cmd[auto + 1]).toBe('high')
-    // The per-run tool removal goes before the prompt.
+    // No autonomy flag: the guard hook approves the one Slack reply, and nothing else is auto-approved.
+    expect(cmd.some((token) => token.startsWith('--auto'))).toBe(false)
+    // The per-run guard settings and tool removal go before the prompt.
     const restricted = JSON.parse(
-      await pyEval('print(json.dumps(m.droid_command("PROMPT", None, ("Execute", "FetchUrl"))))'),
+      await pyEval('print(json.dumps(m.droid_command("PROMPT", None, ("Execute", "FetchUrl"), "/s.json")))'),
     )
-    expect(restricted.slice(-3)).toEqual(['--remove-tools', 'Execute,FetchUrl', 'PROMPT'])
+    expect(restricted.slice(-5)).toEqual(['--settings', '/s.json', '--remove-tools', 'Execute,FetchUrl', 'PROMPT'])
 
     const plist = readFileSync(
       join(import.meta.dir, '..', 'runner', 'com.crucible.fast-lane-runner.daemon.plist'),
@@ -551,6 +554,31 @@ describe('fast-lane runner', () => {
     expect(runs.map((run) => run.outcome)).toEqual(['timeout'])
     expect(runs[0]?.duration_s).toBeLessThan(10)
   })
+
+  for (const [stage, slow] of [
+    ['tool listing', {FAKE_LIST_TOOLS_SLEEP: '30'}],
+    ['forward', {FAKE_FORWARD_SLEEP: '30'}],
+  ] as const) {
+    test.skipIf(TIMEOUT_BIN === undefined)(`a slow ${stage} is bounded by the same run timeout`, async () => {
+      const {env, state, droidState} = setup([entry(1764092400000, NAZAR)], {
+        FAST_LANE_TIMEOUT_CMD: TIMEOUT_BIN as string,
+        FAST_LANE_TIMEOUT_S: '2',
+        FAST_LANE_KILL_AFTER_S: '1',
+        FAKE_DROID_SLEEP: '0',
+        ...slow,
+      })
+      await runOnce(env)
+
+      const runs = readFileSync(join(state, 'runs.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+      expect(runs.map((run) => run.outcome)).toEqual(['timeout'])
+      expect(runs[0]?.duration_s).toBeLessThan(10)
+      expect(existsSync(join(droidState, 'forwards.jsonl'))).toBe(false)
+      expect(requests.filter((r) => r.method === 'POST' && r.body.includes('picked_up'))).toEqual([])
+    })
+  }
 
   test('a restart adopts surviving runs and never exceeds the slots', async () => {
     const entries = [entry(1764092400000, NAZAR), entry(1764092401000, NAZAR), entry(1764092402000, NAZAR)]
@@ -1349,8 +1377,94 @@ describe('fast-lane runner', () => {
       ])
       expect(outcomes(state)).toEqual(['done'])
       expect(pickedUp()).toHaveLength(1)
+      // The envelope, the guard settings and the guard's post marker are all gone.
       expect(readdirSync(env.FAST_LANE_TMP_DIR as string)).toEqual([])
       expect(readFileSync(join(state, 'exec.log'), 'utf8')).toContain('root 200')
+      // Every tool call goes through the guard, bound to this message's channel and thread.
+      const [settings] = lines(join(droidState, 'settings.jsonl'))
+      expect(settings.hooks.hooksDisabled).toBe(false)
+      const [group] = settings.hooks.PreToolUse
+      expect(group.matcher).toBe('*')
+      expect(group.hooks[0].onFailure).toBe('block')
+      expect(group.hooks[0].command).toContain(`--guard ${CHANNEL} ${first.envelope.thread_ts} `)
+    })
+
+    test('the guard allows the state files, this thread and one reply in it, and denies everything else', async () => {
+      const ws = mkdtempSync(join(tmpdir(), 'fast-lane-ws-'))
+      const envelope = join(ws, 'fastlane-1.json')
+      const posted = join(ws, 'posted')
+      const T = '1796000000.000100'
+      const post = (input: Record<string, unknown>) => ({
+        tool_name: 'slack__post_message',
+        tool_input: {input: {channel: CHANNEL, thread_ts: T, text: 'hi', reply_broadcast: null, ...input}},
+      })
+      const cases: [string, unknown][] = [
+        ['allow', {tool_name: 'Read', tool_input: {file_path: join(ws, 'root-state.json')}}],
+        [
+          'allow',
+          {
+            tool_name: 'Read',
+            tool_input: {file_path: join(ws, '..', ws.split('/').pop() as string, 'other-state.json')},
+          },
+        ],
+        ['allow', {tool_name: 'Read', tool_input: {file_path: envelope}}],
+        ['allow', {tool_name: 'Grep', tool_input: {pattern: 'x', path: join(ws, 'forge-state.json')}}],
+        ['deny', {tool_name: 'Read', tool_input: {file_path: join(ws, 'bridge.json')}}],
+        ['deny', {tool_name: 'Grep', tool_input: {pattern: 'token'}}],
+        ['deny', {tool_name: 'LS', tool_input: {directory_path: ws}}],
+        ['allow', {tool_name: 'ToolSearch', tool_input: {query: 'select:slack__post_message'}}],
+        ['allow', {tool_name: 'Script', tool_input: {script: 'text(1)'}}],
+        ['allow', {tool_name: 'slack__get_conversation_replies', tool_input: {input: {channel: CHANNEL, ts: T}}}],
+        ['deny', {tool_name: 'slack__get_conversation_replies', tool_input: {input: {channel: CHANNEL, ts: '1.2'}}}],
+        ['deny', {tool_name: 'slack__get_conversation_history', tool_input: {input: {channel: CHANNEL}}}],
+        ['deny', post({channel: 'C0OTHER'})],
+        ['deny', post({thread_ts: null})],
+        ['deny', post({reply_broadcast: true})],
+        ['allow', post({})],
+        ['deny', post({})],
+        ['deny', {tool_name: 'slack__delete_message', tool_input: {channel: CHANNEL, ts: T}}],
+        ['deny', {tool_name: 'cloudflare__deploy_worker', tool_input: {}}],
+        ['deny', {tool_name: 'Execute', tool_input: {command: 'true'}}],
+        ['deny', {tool_name: 'Read', tool_input: 'not an object'}],
+        ['deny', 'not a call'],
+      ]
+      const decisions = JSON.parse(
+        await pyEval(
+          [
+            `m.WORKSTREAM_DIR = m.Path(${JSON.stringify(ws)})`,
+            `calls = json.loads(${JSON.stringify(JSON.stringify(cases.map(([, call]) => call)))})`,
+            `print(json.dumps([m.guard_decision(c, ${JSON.stringify(CHANNEL)}, "${T}", ${JSON.stringify(envelope)}, ${JSON.stringify(posted)}) for c in calls]))`,
+          ].join('\n'),
+        ),
+      ) as (string | null)[]
+      expect(decisions.map((reason): string => (reason === null ? 'allow' : 'deny'))).toEqual(
+        cases.map(([want]) => want),
+      )
+      expect(decisions[decisions.length - 6]).toContain('already posted')
+    })
+
+    test('the --guard hook command prints a PreToolUse decision', async () => {
+      const decide = async (call: string) => {
+        const proc = Bun.spawn(
+          ['/usr/bin/python3', RUNNER, '--guard', CHANNEL, '1.1', join(tmpdir(), 'fastlane-x.json')],
+          {
+            env: {...process.env, FAST_LANE_TIMEOUT_CMD: ''},
+            stdin: new TextEncoder().encode(call),
+            stdout: 'pipe',
+          },
+        )
+        const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+        expect(exitCode).toBe(0)
+        return JSON.parse(stdout).hookSpecificOutput
+      }
+      expect(await decide(JSON.stringify({tool_name: 'Script', tool_input: {script: ''}}))).toEqual({
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      })
+      const denied = await decide(JSON.stringify({tool_name: 'Execute', tool_input: {command: 'id'}}))
+      expect(denied.permissionDecision).toBe('deny')
+      expect(denied.permissionDecisionReason).toContain('Execute is not available')
+      expect((await decide('not json')).permissionDecision).toBe('deny')
     })
 
     test('a run without a valid result line is forwarded as "nothing posted"', async () => {

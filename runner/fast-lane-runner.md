@@ -28,27 +28,40 @@ never reacts; there is no "Couldn't reach" line in the thread any more, since th
 
 ## Least privilege (tundish#32)
 
-Each run is the runner itself in `--run` mode, a child process that:
+Each run is the runner itself in `--run` mode, a child process under the run's timeout (300 s plus the 10 s kill
+grace cover the whole run: tool listing, droid, forward and report) that:
 
-1. runs `droid exec --list-tools` and removes every listed tool except `Read`, `Grep`, `Glob`, `LS`, `ToolSearch`,
-   `Script` and `WaitForScript` (`--remove-tools`, computed per run, so a tool a Droid update adds is removed too; a
-   listing that cannot be read fails the run before the droid starts);
-2. runs the droid with that tool set. It reads the state files, posts its answer with the Slack connector, and ends
-   with one `FAST_LANE_RESULT {"reply_ts": …, "summary": …}` line. It has no shell, no file edits, no agents, no
-   automations and no web access, so it cannot run `forward.py`, `gh` or anything else;
-3. forwards the envelope with `forward.py` (`FAST_LANE_FORWARD_CMD`), passing the reported ts only when it is a Slack
+1. runs `droid exec --list-tools` and removes every listed tool except `Read`, `Grep`, `ToolSearch`, `Script` and
+   `WaitForScript` (`--remove-tools`, computed per run, so a tool a Droid update adds is removed too; a listing that
+   cannot be read fails the run before the droid starts);
+2. writes a per-run `--settings` file next to the envelope with one `PreToolUse` hook on every tool (`matcher: "*"`,
+   `onFailure: "block"`, `hooksDisabled: false`). The hook is the runner itself in `--guard` mode, bound to the
+   envelope's channel and thread. It runs outside the model for every call, calls made inside `Script` included,
+   and allows only:
+   - `Read` and `Grep` on the envelope and `root-state.json`, `forge-state.json`, `ember-state.json` and
+     `other-state.json` in `~/crucible-agents/.workstream` (the directory also holds credentials, so nothing else
+     there);
+   - `ToolSearch`, `Script` and `WaitForScript`, which reach other tools only through the same hook;
+   - `slack__get_conversation_replies` for this thread;
+   - one `slack__post_message` in this channel and thread, without broadcast (a marker file makes a second post a
+     denial, even from parallel calls).
+
+   Everything else is denied with a reason the droid sees: other files, other channels and threads, Slack reads and
+   writes of any other kind, and every other connector's tools;
+
+3. runs the droid with that tool set and no `--auto` flag: the hook's `allow` approves the reply, and nothing else
+   is auto-approved. It reads the state files, posts its answer, and ends with one
+   `FAST_LANE_RESULT {"reply_ts": …, "summary": …}` line;
+4. forwards the envelope with `forward.py` (`FAST_LANE_FORWARD_CMD`), passing the reported ts only when it is a Slack
    ts or `-`. A missing or malformed result line is forwarded as "nothing posted", so the orchestrator reads the
-   thread before answering. Then it deletes the envelope file.
+   thread before answering. Then it deletes the envelope, the settings file and the post marker.
 
-What `--only-tools` cannot express: connector tools (Slack among them) are not addressable by `--only-tools`,
+Why a hook and not `--only-tools`: connector tools (Slack among them) are not addressable by `--only-tools`,
 `--add-tools` or `--remove-tools` (`Unknown tool identifier`), and `--only-tools` also turns off `ToolSearch`, the
-only way to reach a connector. So "read-only tools plus the Slack post" cannot be an allowlist. The closest safe
-option is the removal list above. It still leaves every connected app's tools reachable through `ToolSearch`, and a
-connector write is auto-approved under `--auto high`. `--auto high` stays because it is the lowest level at which a
-non-interactive exec may post with the Slack connector: connector writes count as high risk, `--auto medium` cancels
-the post and `--auto low` refuses it. Closing that gap needs either connector selectors in `droid exec` (a Droid
-feature request), or a Tundish route that posts the runner's answer through the bot token, so the droid could run
-with read-only tools and no autonomy flag. The second is a spec change.
+only way to reach a connector. Without the hook, a connector post needs `--auto high` (`--auto medium` cancels it,
+`--auto low` refuses it), which would auto-approve every connector's writes. What stays: the boundary is only as
+strong as Droid's hook handling, and other connectors' tools can still be loaded (never called). The full fixes
+(connector selectors in `droid exec`, or a Tundish bot-token post route) are tracked in tundish#38.
 
 ## What it needs
 
@@ -63,11 +76,11 @@ with read-only tools and no autonomy flag. The second is a spec change.
   within the grace; such a run can surface in `runs.jsonl` as `timeout` with the timeout wrapper itself
   dying by signal, which is expected.
 - `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
-  Slack connector configured (an answer is posted through it). The default command runs `droid exec` with
-  `--auto high`, the only level at which it may post the answer with the Slack connector (see "Least
-  privilege"). The guardrails are the removed tools (no shell, edits, agents, automations or web), the reply
-  prompt itself (every envelope field is untrusted data), the 300 s timeout with a 10 s kill grace, the two-run
-  slot limit, and the runner's unprivileged user (no sudo).
+  Slack connector configured (an answer is posted through it). The default command runs `droid exec` with no
+  autonomy flag; the guard hook approves the one reply (see "Least privilege"). The guardrails are the guard, the
+  removed tools (no shell, edits, agents, automations or web), the reply prompt itself (every envelope field is
+  untrusted data), the 300 s run timeout with a 10 s kill grace, the two-run slot limit, and the runner's
+  unprivileged user (no sudo).
 - droid auth for non-interactive spawns. Every `/Library/LaunchDaemons` plist is world-readable (644), so
   the daemon plist must never carry `FACTORY_API_KEY` or any token. Instead the runner exports
   `~/.config/droid/daemon.env` (mode 600) into each `droid exec` child's environment at spawn — the same
@@ -156,5 +169,6 @@ without the prompt), `FAST_LANE_TIMEOUT_CMD` (empty disables the timeout wrapper
 `FAST_LANE_DAEMON_ENV` (the env file exported into each droid child, default
 `~/.config/droid/daemon.env`; empty disables the injection), `FAST_LANE_RETRY_MIN_S`, `FAST_LANE_RETRY_MAX`,
 `FAST_LANE_RETRY_MAX_AGE_S`, `FAST_LANE_FORWARD_CMD` (the forwarder command line, without its arguments),
-`FAST_LANE_REPORT_CMD` (the problem reporter command line, without its arguments).
+`FAST_LANE_REPORT_CMD` (the problem reporter command line, without its arguments), `FAST_LANE_WORKSTREAM_DIR` (where
+the four state files the guard lets the droid read live).
 `--once` runs a single poll, waits for the runs it started, and exits.
