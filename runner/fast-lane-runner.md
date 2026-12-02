@@ -2,9 +2,10 @@
 
 The worker half of the fast lane (see `specs/0001-slack-bridge.md`, "Fast-lane inbox") writes every routed
 envelope to a KV inbox. This runner polls that inbox from the Crucible Mac mini and hands Nazar's messages to a
-local `droid exec`, which answers a status question in the Slack thread within about a minute and forwards the
-message to the workstream's relay. The runner acks each entry once its run is live, which removes it from the inbox.
-When the run exits cleanly it acks the entry again with `picked_up: true`, and Tundish then adds a
+local `droid exec`, which answers a status question in the Slack thread within about a minute. The runner then
+forwards the message to the workstream's relay itself, with the answer's ts and summary the droid reports. The runner
+acks each entry once its run is live, which removes it from the inbox. When the run is answered and forwarded it acks
+the entry again with `picked_up: true`, and Tundish then adds a
 `white_check_mark` reaction to its instant ack ("Got it, routed to …"): the reaction means the fast lane handled the
 message, so a failed run never shows it, and Tundish reacts at most once. Messages from anyone else are acked without
 `picked_up` and left to the workstream pollers.
@@ -22,7 +23,50 @@ and dropped, as before.
 
 What the reaction does not cover: a run a previous runner started and this one adopted after a restart has no
 known exit code, so it never reacts (its output is still checked for the usage limit). A run whose forward to the
-relay failed still exits 0 and reacts; the droid posts the "Couldn't reach" line in the thread instead.
+relay failed is recorded as `forward_failed`, reported with `report-problem.sh` (relay, `fast-lane-forward`), and
+never reacts; there is no "Couldn't reach" line in the thread any more, since the runner has no Slack access.
+
+## Least privilege (tundish#32)
+
+Each run is the runner itself in `--run` mode, a child process under the run's timeout (300 s plus the 10 s kill
+grace cover the whole run: tool listing, droid, forward and report) that:
+
+1. runs `droid exec --list-tools` and removes every listed tool except `Read`, `Grep`, `ToolSearch`, `Script` and
+   `WaitForScript` (`--remove-tools`, computed per run, so a tool a Droid update adds is removed too; a listing that
+   cannot be read fails the run before the droid starts);
+2. writes a `--settings` file, in an owner-only per-run directory with an unpredictable name, with one `PreToolUse` hook on every tool (`matcher: "*"`,
+   `onFailure: "block"`, `hooksDisabled: false`). The hook is the runner itself in `--guard` mode, bound to the
+   envelope's channel and thread. It runs outside the model for every call, calls made inside `Script` included,
+   and allows only:
+   - `Read` and `Grep` on the envelope and `root-state.json`, `forge-state.json`, `ember-state.json` and
+     `other-state.json` in `~/crucible-agents/.workstream` (the directory also holds credentials, so nothing else
+     there);
+   - `ToolSearch`, `Script` and `WaitForScript`, which reach other tools only through the same hook;
+   - `slack__get_conversation_replies` for this thread;
+   - one `slack__post_message` in this channel and thread, without broadcast (a marker file makes a second post a
+     denial, even from parallel calls).
+
+   Everything else is denied with a reason the droid sees: other files, other channels and threads, Slack reads and
+   writes of any other kind, and every other connector's tools;
+
+3. runs the droid with that tool set and no `--auto` flag: the hook's `allow` approves the reply, and nothing else
+   is auto-approved. It reads the state files, posts its answer, and ends with one
+   `FAST_LANE_RESULT {"reply_ts": …, "summary": …}` line;
+4. forwards the envelope with `forward.py` (`FAST_LANE_FORWARD_CMD`), passing the reported ts only when it is a Slack
+   ts or `-`. A missing or malformed result line is forwarded as "nothing posted", so the orchestrator reads the
+   thread before answering. Then it deletes the envelope and the run directory.
+
+The `--run` process survives the timeout's TERM and keeps waiting on its children (it forwards and reports
+nothing after it), so GNU timeout's KILL after the grace still reaches a droid that ignores TERM. Each run also
+leads its own process group, which the runner kills as soon as the run's top process exits, so nothing a run started
+outlives its slot.
+
+Why a hook and not `--only-tools`: connector tools (Slack among them) are not addressable by `--only-tools`,
+`--add-tools` or `--remove-tools` (`Unknown tool identifier`), and `--only-tools` also turns off `ToolSearch`, the
+only way to reach a connector. Without the hook, a connector post needs `--auto high` (`--auto medium` cancels it,
+`--auto low` refuses it), which would auto-approve every connector's writes. What stays: the boundary is only as
+strong as Droid's hook handling, and other connectors' tools can still be loaded (never called). The full fixes
+(connector selectors in `droid exec`, or a Tundish bot-token post route) are tracked in tundish#38.
 
 ## What it needs
 
@@ -37,12 +81,11 @@ relay failed still exits 0 and reacts; the droid posts the "Couldn't reach" line
   within the grace; such a run can surface in `runs.jsonl` as `timeout` with the timeout wrapper itself
   dying by signal, which is expected.
 - `droid` on the PATH of the user running the agent (the plist sets PATH to include `~/.local/bin`), with the
-  Slack connector configured (an answer is posted through it). The default command runs `droid exec` with
-  `--auto high`: an answer posts through the Slack connector, and a non-interactive exec auto-cancels that
-  outward write under anything lower (cancelled under `--auto medium`, refused under `--auto low`). High
-  also auto-approves destructive operations, so the guardrails are the reply prompt itself (every envelope
-  field is untrusted data, no repo changes, no agents, no secrets), the 300 s timeout with a 10 s kill
-  grace, the two-run slot limit, and the runner's unprivileged user (no sudo).
+  Slack connector configured (an answer is posted through it). The default command runs `droid exec` with no
+  autonomy flag; the guard hook approves the one reply (see "Least privilege"). The guardrails are the guard, the
+  removed tools (no shell, edits, agents, automations or web), the reply prompt itself (every envelope field is
+  untrusted data), the 300 s run timeout with a 10 s kill grace, the two-run slot limit, and the runner's
+  unprivileged user (no sudo).
 - droid auth for non-interactive spawns. Every `/Library/LaunchDaemons` plist is world-readable (644), so
   the daemon plist must never carry `FACTORY_API_KEY` or any token. Instead the runner exports
   `~/.config/droid/daemon.env` (mode 600) into each `droid exec` child's environment at spawn — the same
@@ -66,8 +109,9 @@ relay failed still exits 0 and reacts; the droid posts the "Couldn't reach" line
   `token` is the same value the worker checks on `/inbox` and `/inbox/ack`; `channel` and `nazar` select which
   envelopes the fast lane runs (only Nazar's) and which channel the reply prompt checks. The ids are config,
   not code, so the repo's secret scan never sees them.
-- `~/crucible-agents/.workstream/reports/root/forward.py` (Root's relay forwarder) and the workstream state
-  files the reply prompt reads.
+- `~/crucible-agents/.workstream/reports/root/forward.py` (Root's relay forwarder, run by the runner),
+  `~/crucible-agents/hq/scripts/workstream/report-problem.sh` (reports a failed forward), and the workstream
+  state files the reply prompt reads.
 
 ## Install
 
@@ -112,7 +156,8 @@ The state files that hold message text (`handled/`, `retry/`, `active/*/run.json
 owner-only (0600), and markers and retry files are replaced atomically.
 
 - `runs.jsonl` — one line per run: `wait_s` (Slack message to run start, the latency we care about),
-  `outcome` (`done`, `timeout`, `failed:<rc>`, `usage_limit` for a run that hit the Droid usage limit, plus
+  `outcome` (`done`, `timeout`, `failed:<rc>`, `usage_limit` for a run that hit the Droid usage limit, `forward_failed` for an answered run whose forward to the
+  relay failed, plus
   `adopted:exit` for a run a previous runner started and `lost` for one that died before this runner could adopt
   it), `duration_s`. A retried message has one line per attempt.
 - `exec.log` — droid output, one block per run, appended when the run ends (a live run writes to
@@ -128,5 +173,7 @@ Every path and command is an environment variable: `FAST_LANE_STATE_DIR`, `FAST_
 without the prompt), `FAST_LANE_TIMEOUT_CMD` (empty disables the timeout wrapper), `FAST_LANE_TMP_DIR`,
 `FAST_LANE_DAEMON_ENV` (the env file exported into each droid child, default
 `~/.config/droid/daemon.env`; empty disables the injection), `FAST_LANE_RETRY_MIN_S`, `FAST_LANE_RETRY_MAX`,
-`FAST_LANE_RETRY_MAX_AGE_S`.
+`FAST_LANE_RETRY_MAX_AGE_S`, `FAST_LANE_FORWARD_CMD` (the forwarder command line, without its arguments),
+`FAST_LANE_REPORT_CMD` (the problem reporter command line, without its arguments), `FAST_LANE_WORKSTREAM_DIR` (where
+the four state files the guard lets the droid read live).
 `--once` runs a single poll, waits for the runs it started, and exits.

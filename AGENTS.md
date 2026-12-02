@@ -17,7 +17,8 @@ config loading, KV, Slack and relay clients, the `RelayGate` Durable Object, log
 entry). Tests are in `test/`; `wrangler.jsonc` declares the bindings. Setup steps are in [`README.md`](README.md).
 `runner/` holds the fast-lane runner, a local LaunchDaemon that polls the Worker's fast-lane inbox (`GET /inbox`,
 `POST /inbox/ack`, spec "Fast-lane inbox") and hands Nazar's messages to a local droid within seconds; the Worker marks
-a handled message with a reaction on its instant ack, and the droid answers status questions in the thread.
+a handled message with a reaction on its instant ack, the droid answers status questions in the thread, and the runner
+forwards the message to the relay.
 
 ## Where to find information
 
