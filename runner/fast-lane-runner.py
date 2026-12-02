@@ -696,8 +696,10 @@ class AdoptedProc:
     """A run started by a previous runner process and still alive; counted toward the slots so a
     restart never exceeds SLOTS concurrent droids. Its exit code is unknown; exit is observed by pid."""
 
-    def __init__(self, pid: int) -> None:
+    def __init__(self, pid: int, pgid: Optional[int] = None) -> None:
         self.pid = pid
+        # The run's own process group, killed when the run exits; None for a run that did not lead one.
+        self.pgid = pgid
 
     def poll(self) -> Optional[int]:
         return None if pid_alive(self.pid) else 0
@@ -749,7 +751,10 @@ class Runs:
                 # The run file predates the marker (a crash between the two writes): restore it, or
                 # the redelivery of this very id would spawn the same envelope a second time.
                 write_marker(marker_key, {'pid': pid, 'state': 'started'})
-            self.children[AdoptedProc(pid)] = (slot.name, marker_key, started_at, wait_s)
+            # Only a run that recorded leading its own group (pgid == pid) has its group killed;
+            # an older run shares the previous runner's group.
+            pgid = pid if info.get('pgid') == pid else None
+            self.children[AdoptedProc(pid, pgid)] = (slot.name, marker_key, started_at, wait_s)
             log(f'adopted run {slot.name} (pid {pid})')
 
     def reap(self) -> None:
@@ -757,12 +762,13 @@ class Runs:
             rc = proc.poll()
             if rc is None:
                 continue
-            if not isinstance(proc, AdoptedProc):
+            pgid = proc.pgid if isinstance(proc, AdoptedProc) else proc.pid
+            if pgid is not None:
                 # The run leads its own process group (start_new_session), so nothing it started
                 # outlives it and holds resources past its slot: GNU timeout's KILL after the grace
                 # never fires once its direct child is gone, which a droid ignoring TERM survives.
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
             # Adopted runs carry their original wall-clock start and wait from run.json; the runs
@@ -855,6 +861,8 @@ class Runs:
             json.dumps(
                 {
                     'pid': proc.pid,
+                    # start_new_session: the run leads its own group, which a later runner kills too.
+                    'pgid': proc.pid,
                     'stamp': process_stamp(proc.pid),
                     'started_at': time.time(),
                     'wait_s': max(wait_s, 0.0),

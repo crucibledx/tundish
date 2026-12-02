@@ -770,6 +770,39 @@ describe('fast-lane runner', () => {
     }
   })
 
+  test('an adopted run that exits has its process group killed, so no descendant outlives the slot', async () => {
+    const {env, state} = setup([], {FAST_LANE_POLL_S: '0.2'})
+    mkdirSync(env.FAST_LANE_TMP_DIR as string, {recursive: true})
+    // A run of a previous runner: it leads its own group, starts a long-lived child, and exits.
+    const childPid = join(dir, 'descendant.pid')
+    const leader = Bun.spawn([
+      '/usr/bin/python3',
+      '-c',
+      `import os, subprocess, time\nos.setsid()\nchild = subprocess.Popen(['sleep', '30'])\nopen(${JSON.stringify(childPid)}, 'w').write(str(child.pid))\ntime.sleep(1)`,
+    ])
+    for (let waited = 0; waited < 100 && !existsSync(childPid); waited += 1) await Bun.sleep(20)
+    const descendant = Number(readFileSync(childPid, 'utf8'))
+    const slot = join(state, 'active', '1764092400000:C000TESTFASTLANE:1764092400.000100')
+    mkdirSync(slot, {recursive: true})
+    writeFileSync(slot + '/run.json', JSON.stringify({...JSON.parse(runFile(leader.pid, 1)), pgid: leader.pid}))
+    const proc = Bun.spawn(['/usr/bin/python3', RUNNER], {env, stdout: 'pipe', stderr: 'pipe'})
+    const psState = () =>
+      Bun.spawnSync(['ps', '-o', 'stat=', '-p', String(descendant)])
+        .stdout.toString()
+        .trim()
+    try {
+      for (let waited = 0; waited < 100 && !existsSync(join(state, 'runs.jsonl')); waited += 1) await Bun.sleep(50)
+      expect(readFileSync(join(state, 'runs.jsonl'), 'utf8')).toContain('adopted:exit')
+      // Gone, or a zombie its new parent has not reaped yet.
+      for (let i = 0; i < 20 && /^[^Z]/.test(psState()); i++) await Bun.sleep(100)
+      expect(psState()).toMatch(/^(Z.*)?$/)
+    } finally {
+      proc.kill()
+      await proc.exited
+      if (/^[^Z]/.test(psState())) process.kill(descendant, 'SIGKILL')
+    }
+  })
+
   test('gtimeout on PATH is resolved when no explicit timeout command is set', async () => {
     const binDir = mkdtempSync(join(tmpdir(), 'fast-lane-bin-'))
     const gtimeout = join(binDir, 'gtimeout')
