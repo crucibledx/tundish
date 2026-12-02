@@ -57,7 +57,9 @@ grace cover the whole run: tool listing, droid, forward and report) that:
    thread before answering. Then it deletes the envelope and the run directory.
 
 The `--run` process survives the timeout's TERM and keeps waiting on its children (it forwards and reports
-nothing after it), so GNU timeout's KILL after the grace still reaches a droid that ignores TERM.
+nothing after it), so GNU timeout's KILL after the grace still reaches a droid that ignores TERM. Each run also
+leads its own process group, which the runner kills as soon as the run's top process exits, so nothing a run started
+outlives its slot.
 
 Why a hook and not `--only-tools`: connector tools (Slack among them) are not addressable by `--only-tools`,
 `--add-tools` or `--remove-tools` (`Unknown tool identifier`), and `--only-tools` also turns off `ToolSearch`, the

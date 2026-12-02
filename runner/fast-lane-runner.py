@@ -757,6 +757,14 @@ class Runs:
             rc = proc.poll()
             if rc is None:
                 continue
+            if not isinstance(proc, AdoptedProc):
+                # The run leads its own process group (start_new_session), so nothing it started
+                # outlives it and holds resources past its slot: GNU timeout's KILL after the grace
+                # never fires once its direct child is gone, which a droid ignoring TERM survives.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
             # Adopted runs carry their original wall-clock start and wait from run.json; the runs
             # this process started measure from the monotonic clock.
             duration = time.time() - started if isinstance(proc, AdoptedProc) else time.monotonic() - started
@@ -833,6 +841,7 @@ class Runs:
                     stdout=out,
                     stderr=subprocess.STDOUT,
                     env=child_env,
+                    start_new_session=True,
                 )
         except OSError:
             # No run is live, so nothing may claim this envelope later: remove the file and the slot.

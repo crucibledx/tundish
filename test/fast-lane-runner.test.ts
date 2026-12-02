@@ -558,7 +558,7 @@ describe('fast-lane runner', () => {
     // TERM at 1 s, KILL after a 1 s grace: far under the 31 s an unbound run would take.
     expect(runs.map((run) => run.outcome)).toEqual(['timeout'])
     expect(runs[0]?.duration_s).toBeLessThan(10)
-    // The supervisor outlives the TERM, so the KILL after the grace reaches the droid too.
+    // Nothing the run started outlives it: the supervisor waits out the TERM, and reap kills the group.
     const pid = Number(readFileSync(join(dir, 'stubborn.pid'), 'utf8'))
     // Gone, or a zombie: killed, but its new parent has not reaped it yet (kill(pid, 0) still succeeds
     // on a zombie, and on Linux the orphan's reaper may be slow).
