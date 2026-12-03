@@ -1,8 +1,9 @@
 # Tundish
 
-Tundish (the renamed slack-bridge) is a Slack app and a Cloudflare Worker that deliver every human message in the bridged Slack channels to the Crucible
-workstream (Root, Forge, Ember or Other) that owns the channel or claimed the thread. The design and its acceptance
-contract are in [`specs/0001-slack-bridge.md`](specs/0001-slack-bridge.md).
+Tundish (the renamed slack-bridge) is a Slack app and a Cloudflare Worker that deliver every human message in the
+bridged Slack channels to the Crucible workstream (Root, Forge, Ember or Other) selected by a `root:`, `forge:`,
+`ember:` or `other:` directive (including after a bot mention), the thread's claim, or the channel mapping. The design
+and its acceptance contract are in [`specs/0001-slack-bridge.md`](specs/0001-slack-bridge.md).
 
 ## Setup
 
